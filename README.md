@@ -4,7 +4,7 @@ A standalone Go server that drives a **Joan 6** e-ink display from a
 [TRMNL](https://github.com/usetrmnl/byos_hanami) (BYOS) server — with
 **no Visionect cloud (VSS) dependency**.
 
-The Joan 6 is a 13" 1024×758 4-bit grayscale e-ink panel with a capacitive
+The Joan 6 is a 6" 1024×758 4-bit grayscale e-ink panel with a capacitive
 touchscreen. Out of the box it only talks to Visionect's hosted software. This
 shim reimplements the device-side wire protocol so the panel can be pointed at a
 server you control and show anything you can render to an image — a Home
@@ -85,6 +85,8 @@ All configuration is via environment variables (or the equivalent flags).
 | `ACCESS_TOKEN`     | yes      | —         | TRMNL device access token                                       |
 | `REFRESH_INTERVAL` | no       | `60s`     | Fallback re-fetch interval when TRMNL omits `refresh_rate`      |
 | `LISTEN_ADDR`      | no       | `:11112`  | TCP address the panel connects to                                  |
+| `MODEL`            | no       | `joan6`   | Built-in panel model (`joan6`)                                     |
+| `CAPTURE_DIR`      | no       | —         | Write a hex-dump capture of every panel connection here (bring-up) |
 
 > The `DEVICE_ID` must be uppercase — TRMNL rejects lowercase MACs with
 > `Invalid device ID`.
@@ -110,14 +112,70 @@ docker build -t trmnl-joan-bridge .
 - **Rotation:** the encoder applies a fixed 180° rotation to match this panel's
   scan orientation.
 
+## Using as a Go library
+
+If you want to drive a Joan panel from another server (such as Home Assistant)
+or bring up another Joan hardware model, you can import the packages directly
+instead of forking the whole repository:
+
+```bash
+go get github.com/mrfyda/trmnl-joan-bridge
+```
+
+- **`pv3`** — pure Visionect PV3 wire protocol & panel codecs (`Panel`, `UUID`,
+  `ReadMessage`, `SessionACK`, `SessionACKFor`, `CompressPacket`,
+  `Panel.Pack`, `Panel.EncodeFrame`, `Panel.EncodePartial`).
+- **`joan`** — device-facing TCP server (`Server`, `FrameStore`, `Session`,
+  `NetSession`, optional traffic capture & TLS detection).
+- **`trmnl`** — TRMNL BYOS `/api/display` polling client (`Client`).
+
+### Driving a panel from your own content source (e.g. Home Assistant)
+
+```go
+panel := pv3.Joan6
+// Optional: plug in custom 4-bit quantization / dithering (e.g. Floyd-Steinberg).
+// panel.Quantize = myDitherer
+
+var srv *joan.Server
+srv = joan.New(joan.Config{
+	Panel: panel,
+	OnHello: func(h pv3.Hello) {
+		if h.Telemetry != nil {
+			// Forward battery voltage, RSSI, charge % to your backend.
+		}
+	},
+	OnTouch: func(t pv3.Touch) {
+		// Handle raw (t.X, t.Y) coordinates, then push the updated image:
+		// srv.SetImage(nextImg)
+	},
+})
+
+srv.SetImage(initialImg)
+log.Fatal(srv.ListenAndServe(":11112"))
+```
+
+### Supporting alternative Joan hardware
+
+Define a custom `pv3.Panel` with your display's native geometry, rotation, and
+column scan offset (`ColStart`). If your model also needs a different wire
+handshake or packet pacing (for example, an on-device app using CBOR packets),
+supply `joan.Config.ServeSession` — unrecognised PV3 packets are preserved in
+`pv3.Unknown{Type, Packet}` and replies can be framed with `pv3.CompressPacket`.
+Set `CaptureDir` (or `CAPTURE_DIR`) to hex-dump device traffic during bring-up.
+
+Pull requests adding verified `pv3.Panel` models, session drivers, or built-in
+quantizers/ditherers are very welcome.
+
 ## Repository layout
 
 ```
-main.go          TCP server, TRMNL polling, frame store, heartbeat loop
-pv3/             PV3 wire protocol: framing + decode, full & partial frame encode, session ACK
+main.go          CLI wiring flags/env to pv3, joan, and trmnl
+pv3/             PV3 wire protocol: Panel models, framing + decode, full & partial encode, Session ACK
+joan/            Device TCP server, FrameStore, heartbeat & partial-update loop, traffic capture
+trmnl/           TRMNL BYOS /api/display polling client and telemetry header forwarding
 docs/            reverse-engineered protocol notes
 Dockerfile       multi-stage build → scratch runtime image
-.github/         CI: gofmt/vet/test + multi-arch build & push to ghcr.io
+.github/         CI: gofmt/vet/build/test -race + multi-arch build & push to ghcr.io
 ```
 
 ## Acknowledgements
