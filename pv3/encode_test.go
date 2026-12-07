@@ -20,7 +20,7 @@ func gradient(w, h int) image.Image {
 }
 
 func TestEncodeFrameStructure(t *testing.T) {
-	out := EncodeFrame(gradient(300, 200))
+	out := Joan6.EncodeImage(gradient(300, 200), DefaultUUID)
 
 	if len(out) < headerLen+20+len(preamble)+24 {
 		t.Fatalf("frame too short: %d", len(out))
@@ -37,10 +37,11 @@ func TestEncodeFrameStructure(t *testing.T) {
 		t.Errorf("Checksum = %08x, want %08x", got, want)
 	}
 	// ImageHeader: [Checksum, NrPrimitives, Options, PayloadLength, Reserved].
-	if got := binary.LittleEndian.Uint32(body[4:]); got != numBlocks {
-		t.Errorf("NrPrimitives = %d, want %d", got, numBlocks)
+	const joan6Blocks = 80
+	if got := binary.LittleEndian.Uint32(body[4:]); got != joan6Blocks {
+		t.Errorf("NrPrimitives = %d, want %d", got, joan6Blocks)
 	}
-	// Options = pre-header region length − 4 = (preamble + RectangleHeader + raw tail) − 4.
+	// Options = pre-header region length - 4 = (preamble + RectangleHeader + raw tail) - 4.
 	wantOpts := uint32(len(preamble)+24+preHdrRawSz) - 4
 	if got := binary.LittleEndian.Uint32(body[8:]); got != wantOpts {
 		t.Errorf("Options = %d, want %d", got, wantOpts)
@@ -50,26 +51,76 @@ func TestEncodeFrameStructure(t *testing.T) {
 	}
 }
 
-// EncodeFrame is fully deterministic for identical input (no per-frame nonce).
+// EncodeImage is fully deterministic for identical input (no per-frame nonce).
 func TestEncodeFrameDeterministic(t *testing.T) {
 	img := gradient(64, 64)
-	if a, b := EncodeFrame(img), EncodeFrame(img); !bytes.Equal(a, b) {
-		t.Error("EncodeFrame not deterministic for identical input")
+	if a, b := Joan6.EncodeImage(img, DefaultUUID), Joan6.EncodeImage(img, DefaultUUID); !bytes.Equal(a, b) {
+		t.Error("EncodeImage not deterministic for identical input")
 	}
 }
 
 // The full-frame pre-header (preamble + RectangleHeader) built by buildPreHeader
 // must stay byte-identical to the 84-byte header captured from a real VSS frame —
 // the device validates the size fields, and the rest is device-specific. Guards
-// the region-encoder refactor against drifting the on-the-wire full frame.
+// the panel/region-encoder refactor against drifting the on-the-wire full frame.
 func TestFullFramePreHeaderGolden(t *testing.T) {
 	golden := mustDecodeHex(
 		"0000000000000000420028000d513731373439340000000005000000" +
 			"b3f1a71a2cec050000000000b0e099a0010000000000000018ec0500" +
 			"00000000010000000000000000" +
 			"04f602020100000400000000ec0500")
-	if got := buildPreHeader(fullScreen, nil); !bytes.Equal(got, golden) {
+	if got := buildPreHeader(Joan6.fullScreen(), nil, DefaultUUID); !bytes.Equal(got, golden) {
 		t.Errorf("full-frame pre-header changed:\n got  %x\n want %x", got, golden)
+	}
+}
+
+func TestCustomPanelAndQuantize(t *testing.T) {
+	called := false
+	custom := Panel{
+		Name:     "portrait-test",
+		W:        758,
+		H:        1024,
+		Rotation: 0,
+		ColStart: 340,
+		Quantize: func(src *image.NRGBA) []uint8 {
+			called = true
+			out := make([]uint8, src.Bounds().Dx()*src.Bounds().Dy())
+			for i := range out {
+				out[i] = 0x0A
+			}
+			return out
+		},
+	}
+
+	id := mustUUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+	packed := custom.Pack(gradient(100, 100))
+	if !called {
+		t.Fatal("custom Quantize hook was not called")
+	}
+	if len(packed) != custom.FrameSize() {
+		t.Fatalf("packed len = %d, want %d", len(packed), custom.FrameSize())
+	}
+	if packed[0] != 0xAA {
+		t.Errorf("packed[0] = %02x, want 0xaa", packed[0])
+	}
+
+	frame := custom.EncodeFrame(packed, id)
+	pre := frame[headerLen+20:]
+	if !bytes.Equal(pre[8:24], id[:]) {
+		t.Errorf("frame UUID = %x, want %x", pre[8:24], id[:])
+	}
+	rh := pre[60:84]
+	if w, h := int(binary.LittleEndian.Uint16(rh[8:])), int(binary.LittleEndian.Uint16(rh[10:])); w != 758 || h != 1024 {
+		t.Errorf("rect size = %dx%d, want 758x1024", w, h)
+	}
+}
+
+func TestPanelByName(t *testing.T) {
+	if p, ok := PanelByName("joan6"); !ok || p.W != 1024 || p.H != 758 {
+		t.Errorf("PanelByName(joan6) = %+v, %v", p, ok)
+	}
+	if _, ok := PanelByName("nonexistent"); ok {
+		t.Error("PanelByName(nonexistent) returned ok=true")
 	}
 }
 
@@ -110,7 +161,7 @@ func onebitBMP(w, h int) []byte {
 // Without it image.Decode reports "unknown format" for every image a BYOS
 // server serves, and the shim never renders anything.
 func TestDecodesOneBitBMP(t *testing.T) {
-	raw := onebitBMP(PanelW, PanelH)
+	raw := onebitBMP(Joan6.W, Joan6.H)
 
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
@@ -119,8 +170,8 @@ func TestDecodesOneBitBMP(t *testing.T) {
 	if format != "bmp" {
 		t.Errorf("format = %q, want \"bmp\"", format)
 	}
-	if cfg.Width != PanelW || cfg.Height != PanelH {
-		t.Errorf("size = %dx%d, want %dx%d", cfg.Width, cfg.Height, PanelW, PanelH)
+	if cfg.Width != Joan6.W || cfg.Height != Joan6.H {
+		t.Errorf("size = %dx%d, want %dx%d", cfg.Width, cfg.Height, Joan6.W, Joan6.H)
 	}
 
 	img, format, err := image.Decode(bytes.NewReader(raw))
@@ -130,8 +181,8 @@ func TestDecodesOneBitBMP(t *testing.T) {
 	if format != "bmp" {
 		t.Errorf("format = %q, want \"bmp\"", format)
 	}
-	if got := img.Bounds(); got != image.Rect(0, 0, PanelW, PanelH) {
-		t.Errorf("bounds = %v, want %v", got, image.Rect(0, 0, PanelW, PanelH))
+	if got := img.Bounds(); got != image.Rect(0, 0, Joan6.W, Joan6.H) {
+		t.Errorf("bounds = %v, want %v", got, image.Rect(0, 0, Joan6.W, Joan6.H))
 	}
 	// 0xaa is 10101010, so the first two pixels of a row differ. A decoder that
 	// ignored the palette or the bit packing would return them equal.
@@ -142,7 +193,7 @@ func TestDecodesOneBitBMP(t *testing.T) {
 	}
 
 	// The whole point: a decoded BYOS image must go on to encode as a frame.
-	if n := len(EncodeFrame(img)); n == 0 {
-		t.Error("EncodeFrame returned nothing for a decoded 1-bit BMP")
+	if n := len(Joan6.EncodeImage(img, DefaultUUID)); n == 0 {
+		t.Error("EncodeImage returned nothing for a decoded 1-bit BMP")
 	}
 }

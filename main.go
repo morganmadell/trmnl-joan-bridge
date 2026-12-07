@@ -54,7 +54,8 @@ func main() {
 
 	fc := &frameStore{}
 	st := &deviceStatus{}
-	tc := &trmnlClient{server: *trmnlServer, deviceID: *deviceID, token: *accessToken, fallback: *refresh, status: st}
+	panel := pv3.Joan6
+	tc := &trmnlClient{server: *trmnlServer, deviceID: *deviceID, token: *accessToken, fallback: *refresh, status: st, panel: panel}
 	log.Printf("polling TRMNL at %s (device %s)", *trmnlServer, *deviceID)
 	for {
 		if err := tc.refresh(fc); err != nil {
@@ -62,13 +63,12 @@ func main() {
 			time.Sleep(5 * time.Second)
 			continue
 		}
-		_, full, _, _ := fc.load()
-		if len(full) == 0 {
+		if packed, _, _ := fc.load(); len(packed) == 0 {
 			log.Printf("TRMNL has no image for this device yet — retrying in 10s")
 			time.Sleep(10 * time.Second)
 			continue
 		}
-		log.Printf("initial frame ready (%d bytes)", len(full))
+		log.Printf("initial image ready")
 		break
 	}
 	go tc.loop(fc)
@@ -85,20 +85,20 @@ func main() {
 			log.Printf("accept: %v", err)
 			continue
 		}
-		go handleConn(conn, fc, st, tc)
+		go handleConn(conn, fc, st, tc, panel)
 	}
 }
 
 // handleConn serves a Joan connection for its full lifetime: it wraps the socket
 // as a session and runs the heartbeat exchange policy (serve). The touch handler
 // advances the TRMNL playlist by re-polling.
-func handleConn(conn net.Conn, fc *frameStore, st *deviceStatus, tc *trmnlClient) {
+func handleConn(conn net.Conn, fc *frameStore, st *deviceStatus, tc *trmnlClient, panel pv3.Panel) {
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	log.Printf("[%s] connected", remote)
 
 	s := &netSession{conn: conn, r: bufio.NewReader(conn)}
-	serve(s, fc, st, func() {
+	serve(s, fc, st, panel, func() {
 		if err := tc.refresh(fc); err != nil {
 			log.Printf("[%s] touch refresh failed: %v", remote, err)
 		}
@@ -164,8 +164,9 @@ func (s *netSession) write(p []byte) error {
 // So the first push of any connection is full, a reconnect re-syncs with a full,
 // and a partial is only ever diffed against a frame we know the device shows.
 // Returns when a session read fails (disconnect).
-func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote string) {
+func serve(s session, fc *frameStore, st *deviceStatus, panel pv3.Panel, onTouch func(), remote string) {
 	var lastDisplayed []byte
+	id, known := pv3.DefaultUUID, false
 	for {
 		msg, err := s.read(5 * time.Minute)
 		if err != nil {
@@ -177,18 +178,23 @@ func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote s
 			log.Printf("[%s] touch (%d,%d) → advancing playlist", remote, m.X, m.Y)
 			onTouch()
 		case pv3.Hello:
+			if !m.UUID.IsZero() && (!known || m.UUID != id) {
+				id, known = m.UUID, true
+				log.Printf("[%s] device %s", remote, id)
+			}
 			if m.Telemetry != nil {
 				st.update(*m.Telemetry)
 			}
 		}
 
-		packed, full, version, isNew := fc.load()
-		if len(full) == 0 {
+		packed, version, isNew := fc.load()
+		if len(packed) == 0 {
 			log.Printf("[%s] no frame ready", remote)
 			return
 		}
 
-		if err := s.write(pv3.SessionACK); err != nil {
+		ack := pv3.SessionACK(id)
+		if err := s.write(ack); err != nil {
 			log.Printf("[%s] write ack: %v", remote, err)
 			return
 		}
@@ -207,9 +213,9 @@ func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote s
 
 		// Partial when we have a confirmed baseline and the change is small enough;
 		// EncodePartial returns ok=false (→ full) for a whole-screen or tiny change.
-		frame, mode := full, "full"
+		frame, mode := panel.EncodeFrame(packed, id), "full"
 		if lastDisplayed != nil {
-			if p, ok := pv3.EncodePartial(lastDisplayed, packed); ok {
+			if p, ok := panel.EncodePartial(lastDisplayed, packed, id); ok {
 				frame, mode = p, "partial"
 			}
 		}
@@ -218,7 +224,7 @@ func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote s
 			log.Printf("[%s] write frame: %v", remote, err)
 			return
 		}
-		log.Printf("[%s] pushed %s frame (%d bytes)", remote, mode, len(pv3.SessionACK)+len(frame))
+		log.Printf("[%s] pushed %s frame (%d bytes)", remote, mode, len(ack)+len(frame))
 
 		// Joan replies with an image ACK ~1.6s after rendering the frame. The ACK
 		// confirms the device now shows this framebuffer — the baseline for the
@@ -287,6 +293,7 @@ type trmnlClient struct {
 	fallback time.Duration // configured poll interval when TRMNL gives no refresh_rate
 	rate     atomic.Int64  // TRMNL's last refresh_rate as a time.Duration, 0 if omitted
 	status   *deviceStatus
+	panel    pv3.Panel
 }
 
 type displayResponse struct {
@@ -332,8 +339,8 @@ func (tc *trmnlClient) refresh(fc *frameStore) error {
 	req.Header.Set("Access-Token", tc.token)
 	// Panel resolution is a fixed device fact TRMNL persists and uses for
 	// render sizing. Constant integers, so always valid.
-	req.Header.Set("Width", strconv.Itoa(pv3.PanelW))
-	req.Header.Set("Height", strconv.Itoa(pv3.PanelH))
+	req.Header.Set("Width", strconv.Itoa(tc.panel.W))
+	req.Header.Set("Height", strconv.Itoa(tc.panel.H))
 	// Report our poll cadence (the refresh_rate TRMNL last gave us, or fallback).
 	req.Header.Set("Refresh-Rate", strconv.Itoa(int(tc.interval().Seconds())))
 	// Forward the latest device telemetry (deviceStatus owns the units and the
@@ -365,11 +372,11 @@ func (tc *trmnlClient) refresh(fc *frameStore) error {
 	// local hostname which won't resolve inside a container).
 	imageURL := tc.rewriteHost(dr.ImageURL)
 	log.Printf("TRMNL image_url=%s refresh_rate=%ds", imageURL, dr.RefreshRate)
-	packed, full, err := tc.fetchFrame(imageURL)
+	packed, err := tc.fetchFrame(imageURL)
 	if err != nil {
 		return err
 	}
-	fc.set(packed, full)
+	fc.set(packed)
 	return nil
 }
 
@@ -390,24 +397,21 @@ func (tc *trmnlClient) rewriteHost(rawURL string) string {
 	return u.String()
 }
 
-// fetchFrame downloads the image at url and returns its packed framebuffer plus
-// its full-frame encoding. It uses no client state, but lives here because turning
-// a TRMNL poll into frames is the client's job; frameStore just holds the result.
-func (tc *trmnlClient) fetchFrame(url string) (packed, full []byte, err error) {
+// fetchFrame downloads the image at url and returns its packed framebuffer.
+func (tc *trmnlClient) fetchFrame(url string) ([]byte, error) {
 	resp, err := httpClient.Get(url)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("image fetch returned %s", resp.Status)
+		return nil, fmt.Errorf("image fetch returned %s", resp.Status)
 	}
 	img, _, err := image.Decode(resp.Body)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	packed = pv3.Pack(img)
-	return packed, pv3.EncodeFramePacked(packed), nil
+	return tc.panel.Pack(img), nil
 }
 
 func (tc *trmnlClient) loop(fc *frameStore) {
@@ -417,40 +421,35 @@ func (tc *trmnlClient) loop(fc *frameStore) {
 			log.Printf("TRMNL refresh failed: %v", err)
 			continue
 		}
-		_, full, _, _ := fc.load()
-		log.Printf("frame updated (%d bytes)", len(full))
+		log.Printf("frame updated")
 	}
 }
 
-// frameStore holds the current image as both its packed framebuffer (so serve can
-// diff against what the device last displayed to build a partial update) and its
-// pre-encoded full PV3 frame (the fallback). Tracks delivery state for heartbeats.
-// Pure storage — no HTTP, no image decoding.
+// frameStore holds the current image as its packed framebuffer: serve encodes
+// it for the connected device's UUID at push time (full or partial against
+// lastDisplayed). Tracks delivery state for heartbeats.
 type frameStore struct {
 	mu      sync.Mutex
 	packed  []byte
-	full    []byte
 	version uint64
 	sent    uint64
 }
 
-// set stores the packed framebuffer and its full-frame encoding as current, and
-// bumps the version so the next heartbeat treats it as new (until markSent records
-// that version delivered).
-func (fc *frameStore) set(packed, full []byte) {
+// set stores the packed framebuffer as current, and bumps the version so the
+// next heartbeat treats it as new (until markSent records that version delivered).
+func (fc *frameStore) set(packed []byte) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fc.packed, fc.full = packed, full
+	fc.packed = packed
 	fc.version++
 }
 
-// load returns the current packed framebuffer, its full-frame encoding, the
-// version, and whether it's unsent. Does NOT mark it sent — call markSent(version)
-// after a successful write.
-func (fc *frameStore) load() (packed, full []byte, version uint64, isNew bool) {
+// load returns the current packed framebuffer, the version, and whether it is
+// unsent. Does NOT mark it sent — call markSent(version) after an ImageAck.
+func (fc *frameStore) load() (packed []byte, version uint64, isNew bool) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	return fc.packed, fc.full, fc.version, fc.version > fc.sent
+	return fc.packed, fc.version, fc.version > fc.sent
 }
 
 // markSent records version as delivered. Only advances fc.sent, never rolls back.

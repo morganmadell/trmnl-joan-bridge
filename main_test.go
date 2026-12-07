@@ -20,28 +20,28 @@ import (
 
 func TestFrameStoreNewFrameIsNew(t *testing.T) {
 	fs := &frameStore{}
-	if _, full, _, isNew := fs.load(); full != nil || isNew {
-		t.Fatalf("empty store: full=%v isNew=%v, want nil/false", full, isNew)
+	if packed, _, isNew := fs.load(); packed != nil || isNew {
+		t.Fatalf("empty store: packed=%v isNew=%v, want nil/false", packed, isNew)
 	}
-	fs.set(nil, []byte("a"))
-	_, full, v, isNew := fs.load()
-	if string(full) != "a" || !isNew {
-		t.Fatalf("after set: full=%q isNew=%v, want \"a\"/true", full, isNew)
+	fs.set([]byte("a"))
+	packed, v, isNew := fs.load()
+	if string(packed) != "a" || !isNew {
+		t.Fatalf("after set: packed=%q isNew=%v, want \"a\"/true", packed, isNew)
 	}
 	fs.markSent(v)
-	if _, _, _, isNew := fs.load(); isNew {
+	if _, _, isNew := fs.load(); isNew {
 		t.Fatal("after markSent: isNew=true, want false")
 	}
 }
 
 func TestFrameStoreSetAfterSentIsNewAgain(t *testing.T) {
 	fs := &frameStore{}
-	fs.set(nil, []byte("a"))
-	_, _, v, _ := fs.load()
+	fs.set([]byte("a"))
+	_, v, _ := fs.load()
 	fs.markSent(v)
-	fs.set(nil, []byte("b"))
-	if _, full, _, isNew := fs.load(); string(full) != "b" || !isNew {
-		t.Fatalf("new frame after sent: full=%q isNew=%v, want \"b\"/true", full, isNew)
+	fs.set([]byte("b"))
+	if packed, _, isNew := fs.load(); string(packed) != "b" || !isNew {
+		t.Fatalf("new frame after sent: packed=%q isNew=%v, want \"b\"/true", packed, isNew)
 	}
 }
 
@@ -49,23 +49,23 @@ func TestFrameStoreSetAfterSentIsNewAgain(t *testing.T) {
 // markSent: marking the peeked version sent must NOT swallow the newer frame.
 func TestFrameStoreMarkSentDoesNotSwallowNewerFrame(t *testing.T) {
 	fs := &frameStore{}
-	fs.set(nil, []byte("a"))
-	_, _, vA, _ := fs.load() // peek version A
-	fs.set(nil, []byte("b")) // newer frame lands before we mark A sent
-	fs.markSent(vA)          // mark only A delivered
-	if _, full, _, isNew := fs.load(); string(full) != "b" || !isNew {
-		t.Fatalf("after markSent(A): full=%q isNew=%v, want \"b\"/true (B still unsent)", full, isNew)
+	fs.set([]byte("a"))
+	_, vA, _ := fs.load() // peek version A
+	fs.set([]byte("b"))   // newer frame lands before we mark A sent
+	fs.markSent(vA)       // mark only A delivered
+	if packed, _, isNew := fs.load(); string(packed) != "b" || !isNew {
+		t.Fatalf("after markSent(A): packed=%q isNew=%v, want \"b\"/true (B still unsent)", packed, isNew)
 	}
 }
 
 func TestFrameStoreMarkSentNeverRollsBack(t *testing.T) {
 	fs := &frameStore{}
-	fs.set(nil, []byte("a")) // v1
-	fs.set(nil, []byte("b")) // v2
-	_, _, v2, _ := fs.load()
+	fs.set([]byte("a")) // v1
+	fs.set([]byte("b")) // v2
+	_, v2, _ := fs.load()
 	fs.markSent(v2)
 	fs.markSent(v2 - 1) // stale, lower — must be a no-op
-	if _, _, _, isNew := fs.load(); isNew {
+	if _, _, isNew := fs.load(); isNew {
 		t.Fatal("stale markSent rolled back sent; isNew=true, want false")
 	}
 }
@@ -104,21 +104,22 @@ func (s *scriptedSession) write(p []byte) error {
 }
 
 func TestServePushesNewFrame(t *testing.T) {
+	packed := make([]byte, pv3.Joan6.FrameSize())
 	fc := &frameStore{}
-	fc.set(nil, []byte("FRAME"))
+	fc.set(packed)
 	s := &scriptedSession{reads: []readResult{{msg: pv3.Hello{}}, {msg: pv3.ImageAck{}}}}
-	serve(s, fc, &deviceStatus{}, func() {}, "test")
+	serve(s, fc, &deviceStatus{}, pv3.Joan6, func() {}, "test")
 
 	if len(s.writes) != 2 {
 		t.Fatalf("writes = %d, want 2 (ACK + frame)", len(s.writes))
 	}
-	if !bytes.Equal(s.writes[0], pv3.SessionACK) {
+	if !bytes.Equal(s.writes[0], pv3.SessionACK(pv3.DefaultUUID)) {
 		t.Error("first write is not the SessionACK")
 	}
-	if string(s.writes[1]) != "FRAME" {
-		t.Errorf("second write = %q, want FRAME (full on first push)", s.writes[1])
+	if !bytes.Equal(s.writes[1], pv3.Joan6.EncodeFrame(packed, pv3.DefaultUUID)) {
+		t.Error("second write is not the full frame")
 	}
-	if _, _, _, isNew := fc.load(); isNew {
+	if _, _, isNew := fc.load(); isNew {
 		t.Error("frame still marked new after push + image ACK")
 	}
 }
@@ -126,31 +127,31 @@ func TestServePushesNewFrame(t *testing.T) {
 // With a confirmed baseline, the next image is pushed as a partial (the
 // EncodePartial diff), not a full frame.
 func TestServePushesPartialAgainstBaseline(t *testing.T) {
-	const fbSize = pv3.PanelW * pv3.PanelH / 2
+	fbSize := pv3.Joan6.FrameSize()
 	prev := make([]byte, fbSize)
 	next := make([]byte, fbSize)
 	copy(next, prev)
 	for i := 100000; i < 130000; i++ { // a sizable contiguous change → a valid partial
 		next[i] = 0x5A
 	}
-	fullPrev := pv3.EncodeFramePacked(prev)
-	wantPartial, ok := pv3.EncodePartial(prev, next)
+	fullPrev := pv3.Joan6.EncodeFrame(prev, pv3.DefaultUUID)
+	wantPartial, ok := pv3.Joan6.EncodePartial(prev, next, pv3.DefaultUUID)
 	if !ok {
 		t.Fatal("test setup: EncodePartial returned ok=false")
 	}
 
 	fc := &frameStore{}
-	fc.set(prev, fullPrev)
+	fc.set(prev)
 	s := &scriptedSession{reads: []readResult{
 		{msg: pv3.Hello{}}, {msg: pv3.ImageAck{}}, // push full(prev) → baseline
 		{msg: pv3.Hello{}}, {msg: pv3.ImageAck{}}, // push partial(next)
 	}}
 	s.beforeRead = func(i int) {
 		if i == 2 { // a new frame lands before the second hello
-			fc.set(next, pv3.EncodeFramePacked(next))
+			fc.set(next)
 		}
 	}
-	serve(s, fc, &deviceStatus{}, func() {}, "test")
+	serve(s, fc, &deviceStatus{}, pv3.Joan6, func() {}, "test")
 
 	if len(s.writes) != 4 {
 		t.Fatalf("writes = %d, want 4 (ACK+full, ACK+partial)", len(s.writes))
@@ -168,11 +169,11 @@ func TestServePushesPartialAgainstBaseline(t *testing.T) {
 
 func TestServeAckOnlyWhenUnchanged(t *testing.T) {
 	fc := &frameStore{}
-	fc.set(nil, []byte("FRAME"))
-	_, _, v, _ := fc.load()
+	fc.set(make([]byte, pv3.Joan6.FrameSize()))
+	_, v, _ := fc.load()
 	fc.markSent(v) // already delivered
 	s := &scriptedSession{reads: []readResult{{msg: pv3.Hello{}}}}
-	serve(s, fc, &deviceStatus{}, func() {}, "test")
+	serve(s, fc, &deviceStatus{}, pv3.Joan6, func() {}, "test")
 
 	if len(s.writes) != 1 {
 		t.Fatalf("writes = %d, want 1 (ACK only, frame unchanged)", len(s.writes))
@@ -181,10 +182,10 @@ func TestServeAckOnlyWhenUnchanged(t *testing.T) {
 
 func TestServeTouchAdvances(t *testing.T) {
 	fc := &frameStore{}
-	fc.set(nil, []byte("FRAME"))
+	fc.set(make([]byte, pv3.Joan6.FrameSize()))
 	touched := 0
 	s := &scriptedSession{reads: []readResult{{msg: pv3.Touch{X: 1, Y: 2}}, {msg: pv3.ImageAck{}}}}
-	serve(s, fc, &deviceStatus{}, func() { touched++ }, "test")
+	serve(s, fc, &deviceStatus{}, pv3.Joan6, func() { touched++ }, "test")
 
 	if touched != 1 {
 		t.Fatalf("onTouch called %d times, want 1", touched)
@@ -193,13 +194,13 @@ func TestServeTouchAdvances(t *testing.T) {
 
 func TestServeRecordsTelemetry(t *testing.T) {
 	fc := &frameStore{}
-	fc.set(nil, []byte("FRAME"))
+	fc.set(make([]byte, pv3.Joan6.FrameSize()))
 	st := &deviceStatus{}
 	s := &scriptedSession{reads: []readResult{
 		{msg: pv3.Hello{Telemetry: &pv3.Telemetry{VoltageMv: 3676, RSSIMag: 54, BatteryPct: 20}}},
 		{msg: pv3.ImageAck{}},
 	}}
-	serve(s, fc, st, func() {}, "test")
+	serve(s, fc, st, pv3.Joan6, func() {}, "test")
 
 	h := http.Header{}
 	st.setHeaders(h)
@@ -243,14 +244,14 @@ func TestDeviceStatusDropsImplausible(t *testing.T) {
 // marked unsent so the next connection re-pushes it.
 func TestServeDoesNotMarkSentWithoutImageAck(t *testing.T) {
 	fc := &frameStore{}
-	fc.set(nil, []byte("FRAME"))
+	fc.set(make([]byte, pv3.Joan6.FrameSize()))
 	s := &scriptedSession{reads: []readResult{
 		{msg: pv3.Hello{}},
 		{err: io.EOF}, // dropped before ImageAck
 	}}
-	serve(s, fc, &deviceStatus{}, func() {}, "test")
+	serve(s, fc, &deviceStatus{}, pv3.Joan6, func() {}, "test")
 
-	if _, _, _, isNew := fc.load(); !isNew {
+	if _, _, isNew := fc.load(); !isNew {
 		t.Fatal("frame marked sent despite missing ImageAck")
 	}
 }
@@ -316,7 +317,7 @@ func TestTrmnlRefreshRateAndRace(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tc := &trmnlClient{server: srv.URL, deviceID: "AA:BB:CC:DD:EE:FF", token: "tok", fallback: 45 * time.Second}
+	tc := &trmnlClient{server: srv.URL, deviceID: "AA:BB:CC:DD:EE:FF", token: "tok", fallback: 45 * time.Second, panel: pv3.Joan6}
 	fc := &frameStore{}
 
 	// Concurrent refresh + interval read must pass under -race.

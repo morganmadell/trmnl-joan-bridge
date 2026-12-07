@@ -27,7 +27,6 @@ import (
 // 4720-byte tail is fixed regardless of panel dimensions. For a 1024×758 full
 // frame (388096 bytes), that leaves 79×4800 + 4176 = 383376 bytes (80 blocks).
 const (
-	numBlocks   = 80
 	blockSz     = 4800
 	preHdrRawSz = 4720
 )
@@ -38,42 +37,47 @@ type rect struct{ x, y, w, h int }
 
 func (r rect) payload() int { return r.w * r.h / 2 }
 
-// fullScreen is the rectangle a full frame paints — the whole panel.
-var fullScreen = rect{x: 0, y: 0, w: PanelW, h: PanelH}
+func (p Panel) fullScreen() rect { return rect{x: 0, y: 0, w: p.W, h: p.H} }
 
-// preamble is the 60-byte pre-header preamble captured from a real VSS frame for
-// this device: leading zeros, the device UUID, the PacketImage type (5), and two
-// nonce fields Joan does NOT validate (verified on device). encodeRegion rewrites
-// the two payload-size fields at bytes 32 and 52 per region; the 24-byte
-// RectangleHeader and the raw tail pixels follow it. See docs/pv3-frame-format.md.
+// preamble is the 60-byte pre-header preamble captured from a real VSS frame:
+// a 4-byte prefix, the DataHeader (priority, device UUID at bytes 8..24,
+// PacketImage type 5, nonce ID, length), and the image packet head. Joan does
+// NOT validate the nonces (verified on device). buildPreHeader rewrites the
+// UUID and the two payload-size fields at bytes 32 and 52 per frame; the
+// 24-byte RectangleHeader and the raw tail pixels follow it. See
+// docs/pv3-frame-format.md.
 var preamble = mustDecodeHex(
 	"0000000000000000420028000d513731373439340000000005000000" +
 		"b3f1a71a2cec050000000000b0e099a0010000000000000018ec0500" +
 		"00000000")
 
-// EncodeFrame converts an image.Image to a complete Joan 6 PV3 Frame painting the
-// whole screen. EncodeFrame is encodeRegion over the full-screen rectangle, after
-// packing. See docs/pv3-frame-format.md.
-func EncodeFrame(src image.Image) []byte {
-	return EncodeFramePacked(Pack(src))
+// FrameID is the DataHeader packet ID stamped into every encoded Frame (full or
+// partial). Devices that echo packet IDs in their image ACK return FrameID.
+var FrameID = binary.LittleEndian.Uint32(preamble[4+idOff:])
+
+// EncodeImage converts src to a complete full-screen PV3 frame for device id.
+// Callers that want partial updates should call Pack once and pass the packed
+// framebuffer to EncodeFrame and EncodePartial instead.
+func (p Panel) EncodeImage(src image.Image, id UUID) []byte {
+	return p.EncodeFrame(p.Pack(src), id)
 }
 
-// EncodeFramePacked builds a full PV3 frame from an already-packed framebuffer
-// (PanelW*PanelH/2 bytes, as returned by Pack). The split from EncodeFrame lets a
-// caller pack once and reuse the framebuffer for a subsequent EncodePartial diff.
-func EncodeFramePacked(packed []byte) []byte {
-	return encodeRegion(packed, fullScreen)
+// EncodeFrame builds a full PV3 frame for device id from an already-packed
+// framebuffer (p.FrameSize() bytes, as returned by Pack). Separating Pack from
+// EncodeFrame lets callers pack once, store the framebuffer independent of the
+// device UUID, and diff successive frames for EncodePartial.
+func (p Panel) EncodeFrame(packed []byte, id UUID) []byte {
+	return encodeRegion(packed, p.fullScreen(), id)
 }
 
-// encodeRegion assembles a complete PV3 frame painting data — the region's w*h/2
-// packed pixels — at panel rectangle r. The last preHdrRawSz bytes of data ride in
-// the pre-header tail; the rest are LZ4-chunked into blocks. A full frame is
-// encodeRegion(packed, fullScreen); a partial is encodeRegion(readRegion(packed,
-// r), r). See docs/pv3-frame-format.md.
-func encodeRegion(data []byte, r rect) []byte {
+// encodeRegion assembles a complete PV3 frame for device id painting data —
+// the region's w*h/2 packed pixels — at panel rectangle r. The last preHdrRawSz
+// bytes of data ride in the pre-header tail; the rest are LZ4-chunked into
+// blocks. See docs/pv3-frame-format.md.
+func encodeRegion(data []byte, r rect, id UUID) []byte {
 	tail := data[len(data)-preHdrRawSz:]
 	blocks, count := buildBlocks(data[:len(data)-preHdrRawSz])
-	preHdr := buildPreHeader(r, tail)
+	preHdr := buildPreHeader(r, tail, id)
 
 	// ImageHeader: [Checksum, NrPrimitives, Options=len-4, PayloadLength, Reserved=1]
 	var ih [20]byte
@@ -87,9 +91,14 @@ func encodeRegion(data []byte, r rect) []byte {
 	body = append(body, ih[:]...)
 	body = append(body, preHdr...)
 	body = append(body, blocks...)
+	return withProtocolHeader(body)
+}
 
-	// Outer PV3 ProtocolHeader: [3, 0, 1, body_len, CRC32(body)]
-	outer := make([]byte, 20)
+// withProtocolHeader prepends the outer PV3 ProtocolHeader every server→device
+// message carries: [Version=3, Security=0, Compression=1 (LZ4), len(body),
+// CRC32(body)].
+func withProtocolHeader(body []byte) []byte {
+	outer := make([]byte, headerLen, headerLen+len(body))
 	binary.LittleEndian.PutUint32(outer[0:], 3)
 	binary.LittleEndian.PutUint32(outer[8:], 1)
 	binary.LittleEndian.PutUint32(outer[12:], uint32(len(body)))
@@ -97,12 +106,14 @@ func encodeRegion(data []byte, r rect) []byte {
 	return append(outer, body...)
 }
 
-// buildPreHeader assembles the pre-header for rectangle r: the 60-byte preamble
-// (with its two payload-size fields rewritten — the device validates them), the
-// 24-byte RectangleHeader, then the raw tail pixels. buildPreHeader(fullScreen, …)
-// reproduces the device's full-frame header exactly.
-func buildPreHeader(r rect, tail []byte) []byte {
+// buildPreHeader assembles the pre-header for rectangle r on device id: the
+// 60-byte preamble (with UUID and its two payload-size fields rewritten — the
+// device validates the sizes), the 24-byte RectangleHeader, then the raw tail
+// pixels. buildPreHeader(Joan6.fullScreen(), …, DefaultUUID) reproduces the
+// captured full-frame header byte-for-byte.
+func buildPreHeader(r rect, tail []byte, id UUID) []byte {
 	p := append([]byte(nil), preamble...)
+	copy(p[8:24], id[:])
 	binary.LittleEndian.PutUint32(p[32:], uint32(r.payload()+44))
 	binary.LittleEndian.PutUint32(p[52:], uint32(r.payload()+24))
 
@@ -132,8 +143,7 @@ func rectHeader(r rect) []byte {
 // buildBlocks LZ4-chunks data into blockSz-byte blocks (the last block smaller),
 // returning the wire bytes and the block count for ImageHeader.NrPrimitives. Each
 // block is a 24-byte header [BlockID:u32][BlockLast:u32][compSize:u32][rawSize:u32]
-// [pad:8] then the LZ4 data, stored raw when incompressible. A full frame's
-// blockTotal bytes chunk to numBlocks (79×blockSz + lastBlockSz).
+// [pad:8] then the LZ4 data, stored raw when incompressible.
 func buildBlocks(data []byte) (out []byte, count int) {
 	count = (len(data) + blockSz - 1) / blockSz
 	var comp lz4.Compressor
@@ -164,13 +174,11 @@ func buildBlocks(data []byte) (out []byte, count int) {
 	return out, count
 }
 
-// Pack converts an image to the device's packed 4-bit framebuffer (PanelW*PanelH/2
-// bytes) exactly as EncodeFrame does internally: fixed 180° rotation, resize, and
-// 2-px-per-byte gray4 packing with the colStartOffset scan shift. Callers that want
-// partial updates keep the packed framebuffer of the last displayed image and pass
-// successive frames to EncodePartial.
-func Pack(src image.Image) []byte {
-	return toPackedGray4(rotateImage(src, 180))
+// Pack converts src to the panel's packed 4-bit framebuffer (p.FrameSize()
+// bytes): the panel's Rotation, resize to W×H, 4-bit quantization (via
+// p.Quantize when set), and 2-px/byte packing with the ColStart scan shift.
+func (p Panel) Pack(src image.Image) []byte {
+	return p.toPackedGray4(rotateImage(src, p.Rotation))
 }
 
 // rotateImage applies a clockwise rotation of 0, 90, 180, or 270 degrees.
@@ -210,28 +218,35 @@ func rotateImage(src image.Image, deg int) image.Image {
 	}
 }
 
-// colStartOffset is the e-ink panel's hardware column scan start.
-// The controller begins reading at pixel 224, so packed byte 0 maps to screen column 224.
-// We pre-shift source pixels by this amount so the image appears correctly positioned.
-const colStartOffset = 224
-
-// toPackedGray4 resizes src to PanelW×PanelH, converts to 4-bit grayscale,
-// and packs 2 pixels per byte (high nibble = left pixel). Returns 388096 bytes.
-// Pixels are packed starting at colStartOffset and wrapping, matching the panel's scan order.
-func toPackedGray4(src image.Image) []byte {
-	dst := image.NewNRGBA(image.Rect(0, 0, PanelW, PanelH))
+// toPackedGray4 resizes src to W×H, quantizes to 4-bit grayscale, and packs 2
+// pixels per byte (high nibble = left pixel). Pixels are packed starting at
+// ColStart and wrapping, matching the controller's hardware scan order.
+func (p Panel) toPackedGray4(src image.Image) []byte {
+	dst := image.NewNRGBA(image.Rect(0, 0, p.W, p.H))
 	draw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Src, nil)
 
-	packed := make([]byte, PanelW*PanelH/2)
-	p := 0
-	for y := 0; y < PanelH; y++ {
-		for i := 0; i < PanelW/2; i++ {
-			x0 := (i*2 + colStartOffset) % PanelW
-			x1 := (i*2 + 1 + colStartOffset) % PanelW
-			g0 := to4bit(dst.NRGBAAt(x0, y))
-			g1 := to4bit(dst.NRGBAAt(x1, y))
-			packed[p] = (g0 << 4) | g1
-			p++
+	var gray4 []uint8
+	if p.Quantize != nil {
+		gray4 = p.Quantize(dst)
+	}
+
+	packed := make([]byte, p.FrameSize())
+	idx := 0
+	for y := 0; y < p.H; y++ {
+		rowOff := y * p.W
+		for i := 0; i < p.W/2; i++ {
+			x0 := (i*2 + p.ColStart) % p.W
+			x1 := (i*2 + 1 + p.ColStart) % p.W
+			var g0, g1 uint8
+			if gray4 != nil {
+				g0 = gray4[rowOff+x0] & 0x0f
+				g1 = gray4[rowOff+x1] & 0x0f
+			} else {
+				g0 = to4bit(dst.NRGBAAt(x0, y))
+				g1 = to4bit(dst.NRGBAAt(x1, y))
+			}
+			packed[idx] = (g0 << 4) | g1
+			idx++
 		}
 	}
 	return packed
