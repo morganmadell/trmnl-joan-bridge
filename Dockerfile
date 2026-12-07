@@ -10,6 +10,8 @@ RUN go mod download
 
 COPY *.go ./
 COPY pv3/ ./pv3/
+COPY joan/ ./joan/
+COPY trmnl/ ./trmnl/
 
 RUN CGO_ENABLED=0 go build -trimpath -o /trmnl-joan-bridge -ldflags="-s -w" .
 
@@ -46,4 +48,5 @@ ENV CHROMIUM_BIN=headless-shell
 # Optional (SOURCE=ha): ZONES_FILE (default: zones.json — mount your copy at
 #   this path), RENDER_WAIT_MS (default: 4000), DEBUG_SAVE_SCREENSHOTS
 # Required (SOURCE=trmnl): TRMNL_SERVER, DEVICE_ID, ACCESS_TOKEN
-# Optional (either mode): REFRESH_INTERVAL (default 60s), LISTEN_ADDR (default :11112)
+# Optional (either mode): REFRESH_INTERVAL (default 60s), LISTEN_ADDR (default :11112),
+#   MODEL (default joan6), CAPTURE_DIR

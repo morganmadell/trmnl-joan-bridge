@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 // @brief Make a white image with black rectangles.
@@ -58,33 +58,33 @@ func expectCheck(t *testing.T, img image.Image, p *page, want string) {
 }
 
 func TestCheckRenderInkInsideZonesPasses(t *testing.T) {
-	expectCheck(t, inkImage(pv3.PanelW, pv3.PanelH, checkLabels...), checkPage, "")
+	expectCheck(t, inkImage(pv3.Joan6.W, pv3.Joan6.H, checkLabels...), checkPage, "")
 }
 
 func TestCheckRenderEmptyZoneFails(t *testing.T) {
-	expectCheck(t, inkImage(pv3.PanelW, pv3.PanelH, checkLabels[0]), checkPage, "zone 1 (356,40)-(668,118): no ink")
+	expectCheck(t, inkImage(pv3.Joan6.W, pv3.Joan6.H, checkLabels[0]), checkPage, "zone 1 (356,40)-(668,118): no ink")
 }
 
 func TestCheckRenderInkOnTopRowFails(t *testing.T) {
-	img := inkImage(pv3.PanelW, pv3.PanelH, append(checkLabels, image.Rect(120, 30, 140, 50))...)
+	img := inkImage(pv3.Joan6.W, pv3.Joan6.H, append(checkLabels, image.Rect(120, 30, 140, 50))...)
 	expectCheck(t, img, checkPage, "top row y=40")
 }
 
 func TestCheckRenderInkOnBottomRowFails(t *testing.T) {
-	img := inkImage(pv3.PanelW, pv3.PanelH, append(checkLabels, image.Rect(120, 110, 140, 125))...)
+	img := inkImage(pv3.Joan6.W, pv3.Joan6.H, append(checkLabels, image.Rect(120, 110, 140, 125))...)
 	expectCheck(t, img, checkPage, "bottom row y=117")
 }
 
 func TestCheckRenderInkOnInteriorEdgeFails(t *testing.T) {
-	img := inkImage(pv3.PanelW, pv3.PanelH, append(checkLabels, image.Rect(350, 70, 360, 80))...)
+	img := inkImage(pv3.Joan6.W, pv3.Joan6.H, append(checkLabels, image.Rect(350, 70, 360, 80))...)
 	expectCheck(t, img, checkPage, "right column x=355")
 	expectCheck(t, img, checkPage, "left column x=356")
 }
 
 // A full-width row can have ink at the panel edge. Only an edge shared with another zone is a border.
 func TestCheckRenderOuterEdgeInkPasses(t *testing.T) {
-	p := &page{Zones: []zone{{X1: 0, Y1: 150, X2: pv3.PanelW, Y2: 238}}}
-	img := inkImage(pv3.PanelW, pv3.PanelH, image.Rect(pv3.PanelW-10, 170, pv3.PanelW, 200))
+	p := &page{Zones: []zone{{X1: 0, Y1: 150, X2: pv3.Joan6.W, Y2: 238}}}
+	img := inkImage(pv3.Joan6.W, pv3.Joan6.H, image.Rect(pv3.Joan6.W-10, 170, pv3.Joan6.W, 200))
 	expectCheck(t, img, p, "")
 }
 
@@ -94,11 +94,11 @@ func TestCheckRenderWrongSizeFails(t *testing.T) {
 
 func TestCheckRenderZoneOutOfBoundsFails(t *testing.T) {
 	p := &page{Zones: []zone{{X1: 900, Y1: 700, X2: 1100, Y2: 760}}}
-	expectCheck(t, inkImage(pv3.PanelW, pv3.PanelH), p, "not inside the image")
+	expectCheck(t, inkImage(pv3.Joan6.W, pv3.Joan6.H), p, "not inside the image")
 }
 
 func TestCheckRenderDarkLeftStripFails(t *testing.T) {
-	img := inkImage(pv3.PanelW, pv3.PanelH, append(checkLabels, image.Rect(0, 300, 4, 400))...)
+	img := inkImage(pv3.Joan6.W, pv3.Joan6.H, append(checkLabels, image.Rect(0, 300, 4, 400))...)
 	expectCheck(t, img, checkPage, "left 8 px are not blank")
 }
 

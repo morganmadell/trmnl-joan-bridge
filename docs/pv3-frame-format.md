@@ -49,16 +49,21 @@ CompressPacket(packet) → Marshall(packet) → ToBlocks: chunk into PayloadLeng
 
 ## Block / pixel coverage
 
-The panel is 1024×758 pixels, at 4-bit grayscale. This equals 388096 bytes, at 2 pixels per byte, or 512 bytes per row. The 80 `dataBlock`s cover `packed[0:383376]`, which is 79×4800 + 4176 bytes. `383376 / 512 = 748.78125`, so the blocks do not end on a row boundary: they fully cover the top 748 rows, plus the first 400 bytes of row 749. The pre-header carries the remaining 4720 bytes: `packed[383376:388096]` — the last 112 bytes of row 749, plus the last 9 full rows after it (`112 + 9×512 = 4720`). The panel places these bytes at the end of the framebuffer, after the fixed 180° rotation.
+The panel is 1024×758 pixels, at 4-bit grayscale. This equals 388096 bytes, at 2 pixels per byte. VSS divides the serialized image packet into 4800-byte pieces:
+
+- The **pre-header** (chunk 0 after its 4-byte prefix) carries the 56-byte preamble, the 24-byte `RectangleHeader`, and the **first 4720 bytes** of the region's pixels (`packed[0:4720]`). The total is 4800 bytes.
+- The 80 `dataBlock`s carry the **remaining 383376 bytes** (`packed[4720:388096]`, 79×4800 + 4176).
+
+The panel joins the region as `pre-header pixels ++ blocks`, in natural order, with no column shift and no vertical wrap.
 
 ## The pre-header
 
 ```
-pre-header = 60-byte preamble + RectangleHeader (24 B) + tail pixels (raw, 4720 B)
+pre-header = 60-byte preamble + RectangleHeader (24 B) + first 4720 pixel bytes (raw)
 ```
 
-The 60-byte preamble carries the panel's UUID (`42 00 28 00 0d 51 37 31 37 34 39 34`) and the `PacketImage` type (5). It also carries two nonce fields that the panel does not validate, and two payload-size fields that the panel does validate: byte 32 is `payload + 44`, and byte 52 is `payload + 24`, where `payload` is the region's byte count. The `RectangleHeader` above is the region descriptor. The tail is the last 4720 bytes of the region's pixels, the part the blocks do not cover. `ImageHeader.Options` equals the pre-header region length minus 4.
+The 60-byte preamble carries the device UUID and the `PacketImage` type (5). It also carries two nonce fields that the panel does not validate, and two payload-size fields that the panel does validate: byte 32 is `payload + 44`, and byte 52 is `payload + 24`, where `payload` is the region's byte count. The `RectangleHeader` above is the region descriptor. The raw pixel head is `data[:4720]`. `ImageHeader.Options` equals the pre-header region length minus 4.
 
 ## How the bridge builds a frame
 
-`pv3/encode.go` regenerates the pre-header for every frame. `buildPreHeader` combines the fixed 84-byte header (60-byte `preamble` plus a 24-byte `rectHeader(r)`) with the image's real tail pixels, `packed[383376:388096]`, sent raw, and sets `Options = len − 4`. The bridge LZ4-compresses the 80 blocks, but sends the tail raw. The panel accepts a raw tail; VSS itself sends raw data for content it cannot compress well. This is why the bottom of the panel — the last 9 rows plus a sliver of the row above them — shows live content, not a frozen image.
+`pv3/encode.go` builds the pre-header for every frame: the 60-byte preamble (with the device's UUID and region sizes), the 24-byte `RectangleHeader`, and the first 4720 pixel bytes, `data[:4720]`, sent raw, with `Options = len − 4`. The remaining bytes, `data[4720:]`, are LZ4-compressed in 4800-byte `dataBlock`s (stored raw when they do not compress).

@@ -93,7 +93,7 @@ The Home Assistant dashboard this bridge renders isn't included by default — H
 This is the original upstream mode. It is unchanged, and the bridge still fully supports it.
 
 1. **Polls TRMNL** using the standard TRMNL device protocol: `GET /api/display` with `ID` (the device MAC) and `Access-Token` headers. TRMNL replies with an `image_url` and a `refresh_rate`.
-2. **Fetches and encodes** the image as a Visionect **PV3** frame. The bridge resizes it to 1024×758, converts it to 4-bit grayscale, packs 2 pixels per byte, splits it into 80 LZ4-compressed blocks, and wraps it with the device descriptor and headers.
+2. **Fetches and encodes** the image as a Visionect **PV3** frame. The bridge resizes it to 1024×758, converts it to 4-bit grayscale with Floyd-Steinberg dithering, packs 2 pixels per byte, splits it into LZ4-compressed blocks, and wraps it with the device descriptor and headers.
 3. **Serves the panel** over raw TCP on port 11112. The panel opens a connection and sends a status Hello roughly every 3 minutes. The bridge replies with a session ACK, and, when the image is new, the frame. When only part of the screen changed, the bridge sends a **partial update**: just the changed rectangle, so the panel does a fast, flicker-free local refresh instead of a full repaint. A whole-screen change, or the first push after a (re)connect, sends a full frame. See [`docs/partial-updates.md`](docs/partial-updates.md).
 4. **Reports device health.** The status Hello also carries battery voltage and WiFi RSSI. The bridge parses these values and forwards them to TRMNL as the standard `Battery-Voltage` and `RSSI` headers. So battery and signal appear on the TRMNL device dashboard. See [`docs/status-hello.md`](docs/status-hello.md).
 
@@ -171,6 +171,8 @@ WSL2 stops a whole distro (and every container in it) when the last `wsl.exe` cl
 | `SOURCE` | no | `ha` | `ha` or `trmnl` |
 | `REFRESH_INTERVAL` | no | `60s` | Fallback interval: how often to render or fetch again |
 | `LISTEN_ADDR` | no | `:11112` | TCP address the panel connects to |
+| `MODEL` | no | `joan6` | Built-in panel model (`joan6`) |
+| `CAPTURE_DIR` | no | — | Write a hex-dump capture of every panel connection here (bring-up) |
 
 ## Troubleshooting and touch calibration
 
@@ -232,7 +234,7 @@ docker build -t trmnl-joan-bridge .
 
 ### Tests
 
-Unit tests are in `*_test.go` (package `main`) and in `pv3/`. They need no network, no Chromium, and no device: HTTP calls go to `httptest` servers, and `serve` runs against a scripted fake session. The `onTouch` tests use a Chromium path that cannot start, so the re-render after a tap fails fast and is ignored.
+Unit tests are in `*_test.go` (package `main`) and in `pv3/`, `joan/`, and `trmnl/`. They need no network, no Chromium, and no device: HTTP calls go to `httptest` servers, and the `joan.Server` session loop runs against a scripted fake session. The `onTouch` tests use a Chromium path that cannot start, so the re-render after a tap fails fast and is ignored.
 
 | Test file | What it covers |
 |---|---|
@@ -240,18 +242,20 @@ Unit tests are in `*_test.go` (package `main`) and in `pv3/`. They need no netwo
 | `ha_client_test.go` | `callService` (request shape, error status), `currentPage` fallback, `onTouch` (180-degree flip, no-zone tap, service call), `backoff` |
 | `ha_render_test.go` | `hassTokensJS` (the token must be a JS string literal that holds JSON), `kioskModeJS` (no format artifacts), `leftStripBlank` |
 | `render_check_test.go` | `checkRender` on synthetic images (ink inside the zones, empty zone, ink on the top row, bottom row, or an interior vertical edge, ink on an outer edge, wrong image size, zone out of bounds, dark left strip), the ink threshold |
-| `main_test.go` | `frameStore`, `serve` (full push, partial push, ACK only, touch, telemetry), `deviceStatus`, `env` helpers, `rewriteHost` |
-| `trmnl_test.go` | TRMNL mode: `refresh` (headers, frame, refresh rate, error status), `pollInterval`, and `refresh` and `pollInterval` at the same time (fails under `-race` if the refresh-rate read loses its lock) |
+| `main_test.go` | `env`, `envDuration`, `envInt` |
+| `dither_test.go` | `ditherFloydSteinberg` keeps the mean gray of a flat field |
 | `reap_unix_test.go` | `reapOnce` reaps an exited child (Unix only) |
 | `tools/test_doxygen_go_filter.py` | The Doxygen filter. Run: `python -m unittest tools/test_doxygen_go_filter.py` (also in CI) |
 | `tools/pair_device.Tests.ps1` | `Read-SerialResponse` and `Send-Command` against a fake serial port. Runs on Pester 3.4 (Windows PowerShell 5.1) and Pester 5 (pwsh), and in CI. Run: `Invoke-Pester tools/pair_device.Tests.ps1` |
-| `pv3/*_test.go` | Message decode, full frame encode (golden pre-header), partial update round trip and fallbacks |
+| `pv3/*_test.go` | Message decode, full frame encode (golden pre-header), partial update round trip and fallbacks (upstream) |
+| `joan/*_test.go` | `FrameStore`, the session loop (full push, partial push, ACK only, touch, hello, no image ACK, custom session), `NetSession` timeouts, traffic capture (upstream) |
+| `trmnl/*_test.go` | TRMNL client: headers, host rewrite, telemetry, refresh-rate capping, race with `Interval`, context cancellation (upstream) |
 
 When a bug is found that a test could have caught, add the test in the same change. Tests added this way so far: the `hassTokens` string-literal bug, the Docker directory-in-place-of-`zones.json` failure, and the coordinate flip.
 
 ### API reference (Doxygen)
 
-Every function and type has a Doxygen comment (`@brief`, `@param`, `@return`). Doxygen cannot parse Go, so `tools/doxygen_go_filter.py` turns each `.go` file into C-like declarations first. To build the HTML reference (Doxygen 1.10 or later and Python 3 are required):
+Every function and type in this fork's own files has a Doxygen comment (`@brief`, `@param`, `@return`). The upstream packages `pv3/`, `joan/`, and `trmnl/` keep upstream's Go doc comments, so later upstream merges stay clean; the filter skips declarations that have no `@brief`. Doxygen cannot parse Go, so `tools/doxygen_go_filter.py` turns each `.go` file into C-like declarations first. To build the HTML reference (Doxygen 1.10 or later and Python 3 are required):
 
 ```bash
 doxygen Doxyfile    # output: docs/api/html/index.html (not committed)
@@ -265,26 +269,85 @@ PowerShell functions use comment-based help (`.SYNOPSIS`, `.PARAMETER`, `.OUTPUT
 - **Transport:** Visionect PV3 over TCP port 11112.
 - **Rotation:** the encoder applies a fixed 180° rotation to match this panel's scan orientation. `ha_client.go`'s `onTouch` un-rotates the touch coordinates before it hit-tests them against the zones.
 
+## Using as a Go library
+
+If you want to drive a Joan panel from another server (such as Home Assistant)
+or bring up another Joan hardware model, you can import the packages directly
+instead of forking the whole repository:
+
+```bash
+go get github.com/mrfyda/trmnl-joan-bridge
+```
+
+> Fork note: this fork keeps upstream's module path and does not change `pv3/`, `joan/`, or `trmnl/`. `go get` fetches upstream, which has the same packages but not this fork's Home Assistant mode. `main.go` and `ha_client.go` here are a worked example of the pattern below.
+
+- **`pv3`** — pure Visionect PV3 wire protocol & panel codecs (`Panel`, `UUID`,
+  `ReadMessage`, `SessionACK`, `SessionACKFor`, `CompressPacket`,
+  `Panel.Pack`, `Panel.EncodeFrame`, `Panel.EncodePartial`).
+- **`joan`** — device-facing TCP server (`Server`, `FrameStore`, `Session`,
+  `NetSession`, optional traffic capture & TLS detection).
+- **`trmnl`** — TRMNL BYOS `/api/display` polling client (`Client`).
+
+### Driving a panel from your own content source (e.g. Home Assistant)
+
+```go
+panel := pv3.Joan6
+// Optional: plug in custom 4-bit quantization / dithering (e.g. Floyd-Steinberg).
+// panel.Quantize = myDitherer
+
+var srv *joan.Server
+srv = joan.New(joan.Config{
+	Panel: panel,
+	OnHello: func(h pv3.Hello) {
+		if h.Telemetry != nil {
+			// Forward battery voltage, RSSI, charge % to your backend.
+		}
+	},
+	OnTouch: func(t pv3.Touch) {
+		// Handle raw (t.X, t.Y) coordinates, then push the updated image:
+		// srv.SetImage(nextImg)
+	},
+})
+
+srv.SetImage(initialImg)
+log.Fatal(srv.ListenAndServe(":11112"))
+```
+
+### Supporting alternative Joan hardware
+
+Define a custom `pv3.Panel` with your display's native geometry, rotation, and
+column scan offset (`ColStart`). If your model also needs a different wire
+handshake or packet pacing (for example, an on-device app using CBOR packets),
+supply `joan.Config.ServeSession` — unrecognised PV3 packets are preserved in
+`pv3.Unknown{Type, Packet}` and replies can be framed with `pv3.CompressPacket`.
+Set `CaptureDir` (or `CAPTURE_DIR`) to hex-dump device traffic during bring-up.
+
+Pull requests adding verified `pv3.Panel` models, session drivers, or built-in
+quantizers/ditherers are very welcome.
+
 ## Repository layout
 
 ```
-main.go          TCP server, content-source selection, frame store, heartbeat loop
+main.go          CLI: content-source selection, wiring flags/env to pv3, joan, and trmnl
 ha_client.go     Home Assistant content source: page state, tap routing, HA service calls
 ha_render.go     Headless-Chromium screenshot (via chromedp/CDP): HA auth
                  injection + kiosk-mode chrome hiding
 ha_zones.go      zones.json (page/tap-zone config) loading and hit-testing
 render_check.go  -render-check: render every page once and check it against zones.json
+dither.go        Floyd-Steinberg dithering, plugged in as pv3.Panel.Quantize
 reap_unix.go     Zombie-process reaper (Unix only; reap_other.go is the no-op for other systems)
 zones.example.json  Starting-point zone config matching the parent project's 3-page dashboard
 *_test.go        Unit tests (see "Tests" above)
 Doxyfile         Doxygen configuration (see "API reference" above)
 tools/           measure_zones.ps1, pair_device.ps1, doxygen_go_filter.py, and their tests
-pv3/             PV3 wire protocol: framing + decode, full & partial frame encode, session ACK
+pv3/             PV3 wire protocol: Panel models, framing + decode, full & partial encode, Session ACK
+joan/            Device TCP server, FrameStore, heartbeat & partial-update loop, traffic capture
+trmnl/           TRMNL BYOS /api/display polling client and telemetry header forwarding
 docs/            reverse-engineered protocol notes — mostly this project's own original
                  research (DWARF disassembly, MITM capture analysis, VSS binary inspection),
                  not carried over from upstream — see "Acknowledgements" below
 Dockerfile       multi-stage build → chromedp/headless-shell runtime image
-.github/         CI: gofmt/vet/test + multi-arch build & push to ghcr.io (image name is set
+.github/         CI: gofmt/vet/build/test -race + multi-arch build & push to ghcr.io (image name is set
                  automatically from ${{ github.repository }}, so a fork publishes to its own
                  registry path with no changes needed)
 ```

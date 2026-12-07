@@ -41,8 +41,8 @@ jobs:
       - name: go build
         run: go build ./...
 
-      # -race needs cgo; ubuntu-latest has gcc. TestTRMNLRefreshConcurrentPollInterval
-      # fails here if the TRMNL refresh-rate read loses its lock.
+      # -race needs cgo; ubuntu-latest has gcc. trmnl.TestRefreshRateCappingAndRace
+      # fails here if the TRMNL refresh-rate read loses its atomic.
       - name: go test (race detector)
         run: go test -race ./...
 

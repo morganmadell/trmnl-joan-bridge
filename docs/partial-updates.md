@@ -1,12 +1,12 @@
 # Partial updates (e-ink dirty-rectangle)
 
-**Status: implemented and live.** The bridge sends a partial update when a new image differs from what the panel currently shows in only a small region. A partial update sends only the changed rectangle. Otherwise the bridge sends a full frame. `pv3.EncodePartial` builds the frame. The `serve` loop decides between a partial and a full update. We validated this on the real panel: we saw an image-ACK and a flicker-free local refresh. We used a replayed real VSS partial update as a control.
+**Status: implemented and live.** The bridge sends a partial update when a new image differs from what the panel currently shows in only a small region. A partial update sends only the changed rectangle. Otherwise the bridge sends a full frame. `Panel.EncodePartial` (package `pv3`) builds the frame. The `joan.Server` session loop decides between a partial and a full update. We validated this on the real panel: we saw an image-ACK and a flicker-free local refresh. We used a replayed real VSS partial update as a control.
 
 ## The format
 
 A partial update uses the same frame format as a full image, with a smaller rectangle embedded in it. In VSS, a full update and a partial update go through one encoder: `render.DisplaysEncoder.generateImagePacketUnlocked`, which calls `isFullScreenUnlocked`, `getRectsAndClear`, and `forceFullScreen`. The only difference is the rectangle list. A full update has one rectangle that covers the whole screen.
 
-The pre-header's 84-byte header portion has two parts: a 60-byte preamble and a 24-byte `RectangleHeader` (see [pv3-frame-format.md](pv3-frame-format.md), which calls this the "pre-header header" to distinguish it from the full pre-header — the 84-byte header plus the tail pixels that follow it). For a full frame, the rectangle covers the whole screen:
+The pre-header's 84-byte header portion has two parts: a 60-byte preamble and a 24-byte `RectangleHeader` (see [pv3-frame-format.md](pv3-frame-format.md), which calls this the "pre-header header" to distinguish it from the full pre-header — the 84-byte header plus the first 4720 pixel bytes that follow it). For a full frame, the rectangle covers the whole screen:
 
 ```
 ImageType=1(Gray) ScreenID=0 X=0 Y=0 Width=1024 Height=758
@@ -24,17 +24,19 @@ Everything else is identical: the preamble shape, the `ImageHeader`, the `Protoc
 
 ### Region pixel layout
 
-The region uses region-packed layout: `H` rows by `W/2` bytes, row-major, with stride `W/2` (not the panel's stride of 512). The bridge reads it from the same packed framebuffer that a full frame uses. It applies the colStartOffset scan shift. Region byte `(r, cb)` is:
+The region uses region-packed layout: `H` rows by `W/2` bytes, row-major, with stride `W/2` (not the panel's stride of 512). The bridge reads it directly from the packed framebuffer:
 
 ```
-framebuffer[(Y+r)*512 + ((X/2 + cb − 112) mod 512)]    # 112 = colStartOffset/2 = 224/2
+framebuffer[(Y+r)*rowBytes + (X/2 + cb)]
 ```
 
-Rows do not wrap. Columns wrap at 512, from the −224 px shift. There is no extra rotation between the region and the framebuffer. The 180° rotation and the colStartOffset shift apply equally to full frames and partial frames.
+There is no extra rotation between the region and the framebuffer. The panel's 180° rotation applies equally to full frames and partial frames.
 
-### The tail/block split (the "4720 constant")
+### The head/block split (the "4720 constant")
 
-For every frame, `PayloadLength (= W*H/2) == 4720 + Σ block rawSize`. The region payload has two parts: the pre-header tail (the last 4720 bytes), then the block stream (the rest). The block stream is chunked at a rawSize of 4800, the same as a full frame, where the tail is 4720 bytes and the blocks cover the first 383376 bytes. A multi-rectangle capture tiles three regions back-to-back in this payload with zero bytes left over. This confirms the split byte for byte.
+For every frame, `PayloadLength (= W*H/2) == 4720 + Σ block rawSize`. The region payload is split in natural order. The first 4720 bytes (`region[:4720]`) go raw in the pre-header. The remaining bytes (`region[4720:]`) are LZ4-compressed in 4800-byte `dataBlock`s. The panel joins them as `preHeaderPixels ++ blocks`.
+
+> **Historical note:** earlier versions of this repository put the *last* 4720 bytes in the pre-header and the *first* bytes in the blocks. On a full 1024×758 screen (`rowBytes = 512`), this rotated the framebuffer by 4720 bytes = 9 rows + 112 bytes (224 px). A `colStartOffset = 224` workaround hid the horizontal part of the error, but the full frame still moved 9 rows vertically, and partial rectangles of other widths were scrambled. With the first 4720 bytes in the pre-header and `ColStart = 0`, both full frames and partial updates are aligned (upstream commit 26f75bf, verified on Joan 6 hardware).
 
 ### Coordinate transform (panel is 180°)
 
@@ -54,7 +56,7 @@ This is a 180° point-reflection, clamped to the panel's bounds. The bridge diff
 
 ## How the bridge uses it
 
-`pv3.EncodePartial(prev, next)` diffs two packed framebuffers. It finds the dirty bounding box and builds a region frame. It returns `ok=false` for a whole-screen change, or for a region too small to fill the 4720-byte tail; in both cases the bridge sends a full frame instead. The `serve` loop tracks the framebuffer that the panel has actually rendered. It updates this only on an image-ACK, and resets it on each new connection. So the first push on a connection is a full frame, and a reconnect re-syncs with a full frame. A partial update is only ever diffed against a frame the panel is known to be showing. The bridge skips identical re-polls entirely. So unchanged content no longer triggers a full-screen refresh.
+`Panel.EncodePartial(prev, next, id)` diffs two packed framebuffers. It finds the dirty bounding box and builds a region frame. It returns `ok=false` for a whole-screen change, or for a region too small to fill the 4720-byte pre-header head; in both cases the bridge sends a full frame instead. The `joan.Server` session loop tracks the framebuffer that the panel has actually rendered. It updates this only on an image-ACK, and resets it on each new connection. So the first push on a connection is a full frame, and a reconnect re-syncs with a full frame. A partial update is only ever diffed against a frame the panel is known to be showing. The bridge skips identical re-polls entirely. So unchanged content no longer triggers a full-screen refresh.
 
 ## How it was reverse-engineered
 

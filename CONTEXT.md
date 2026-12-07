@@ -4,22 +4,34 @@ The shared language of trmnl-joan-bridge. This page gives definitions only, not 
 
 ## PV3
 
-The Visionect device wire protocol that the Joan 6 panel speaks over TCP. The bridge reimplements the device-facing side of PV3, so the panel needs no Visionect cloud. Everything the panel sends or receives on the socket is a PV3 **Message** or a PV3 **Frame**.
+The Visionect device wire protocol that Joan panels speak over TCP. The bridge reimplements the device-facing side of PV3, so the panel needs no Visionect cloud. Everything the panel sends or receives on the socket is a PV3 **Message** or a PV3 **Frame**.
 
 ## Message
 
 One thing the panel sends *to* the bridge on its connection. It is exactly one of these:
 
-- **Hello** — the status heartbeat the panel sends roughly every 3 minutes. It carries device telemetry: battery, signal, and charge.
-- **Touch** — a single touch event. It carries panel coordinates. In **SOURCE=trmnl mode only**, the bridge treats every touch as "advance the playlist". In SOURCE=ha mode (this fork's default), a touch is instead un-rotated and hit-tested against **Zones** — see the Page/Zone/Action entries below.
-- **Image ACK** — the panel's acknowledgement that it rendered a pushed **Frame**.
-- **Unknown** — a well-formed but unrecognized message. The bridge carries it, not as an error.
+- **Hello** — the status heartbeat the panel sends roughly every 3 minutes. It carries the **Device UUID**, a packet ID, and device **Telemetry**: battery, signal, and charge.
+- **Touch** — a single touch event. It carries raw panel coordinates. In **SOURCE=trmnl mode only**, the bridge treats every touch as "advance the playlist". In SOURCE=ha mode (this fork's default), a touch is instead un-rotated and hit-tested against **Zones** — see the Page/Zone/Action entries below.
+- **Image ACK** — the panel's acknowledgement that it rendered a pushed **Frame**. It carries the acknowledged packet ID.
+- **Unknown** — a well-formed but unrecognized message. The bridge carries it, not as an error. It keeps its packet type and unpacked bytes, so other code can handle hardware-specific packet types without a change to `pv3`.
 
 A read failure, or a desynced stream, is *not* a Message. It is an error.
 
+## Panel (Model)
+
+One Joan hardware model's display geometry and scan layout (dimensions,
+rotation, column scan offset, and optional 4-bit pixel quantization). The PV3
+wire framing around the pixels is shared across models.
+
+## Device UUID
+
+The 16-byte identity a panel carries in every packet's DataHeader. The shim
+learns it from the panel's **Hello** and addresses every **Session ACK** and
+**Frame** to it.
+
 ## Frame
 
-A rendered image, encoded for the panel and wrapped for PV3 delivery. A **full frame** carries the whole 1024×758 screen. A **partial update** carries only a changed rectangle. The bridge pushes a Frame on first contact, and whenever the image changes: a partial update when it can, a full frame otherwise.
+A rendered image, encoded for a **Panel** and wrapped for PV3 delivery. A **full frame** carries the whole screen (1024×758 on the Joan 6). A **partial update** carries only a changed rectangle. The bridge pushes a Frame on first contact, and whenever the image changes: a partial update when it can, a full frame otherwise.
 
 ## Partial update
 
@@ -31,7 +43,7 @@ The bounding box of the pixels that changed between the device's current image a
 
 ## Session ACK
 
-The fixed reply the bridge sends to a **Hello** from the panel, to (re)establish the session before any **Frame**. It carries the device identity and display parameters.
+The reply the bridge sends to a **Hello** from the panel, to (re)establish the session before any **Frame**. It is addressed to the panel's **Device UUID** and carries the packet ID of the hello.
 
 ## Heartbeat
 

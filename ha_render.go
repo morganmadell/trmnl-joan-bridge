@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 // @brief Screenshot a Home Assistant dashboard page with headless Chromium.
@@ -35,7 +35,7 @@ func renderDashboard(chromiumBin, haURL, haToken, dashboardPath string, waitMs i
 		chromedp.Flag("no-sandbox", true), // required to run Chromium as root in a minimal container
 		chromedp.Flag("hide-scrollbars", true),
 		chromedp.Flag("disable-dev-shm-usage", true),
-		chromedp.WindowSize(pv3.PanelW, pv3.PanelH),
+		chromedp.WindowSize(pv3.Joan6.W, pv3.Joan6.H),
 	)
 
 	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), allocOpts...)
@@ -53,13 +53,13 @@ func renderDashboard(chromiumBin, haURL, haToken, dashboardPath string, waitMs i
 	var buf []byte
 	var sections int
 	err = chromedp.Run(ctx,
-		chromedp.EmulateViewport(int64(pv3.PanelW), int64(pv3.PanelH)),
+		chromedp.EmulateViewport(int64(pv3.Joan6.W), int64(pv3.Joan6.H)),
 		chromedp.Navigate(haURL+"/"),
 		chromedp.Evaluate(setTokenJS, nil),
 		chromedp.Navigate(haURL+dashboardPath),
 		chromedp.Sleep(time.Duration(waitMs)*time.Millisecond),
 		chromedp.Evaluate(countSectionsJS, &sections),
-		chromedp.Evaluate(kioskModeJS(pv3.PanelW, pv3.PanelH), nil),
+		chromedp.Evaluate(kioskModeJS(pv3.Joan6.W, pv3.Joan6.H), nil),
 		chromedp.Sleep(300*time.Millisecond), // let layout settle after the style overrides
 		chromedp.CaptureScreenshot(&buf),
 	)

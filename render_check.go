@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 // inkThreshold is the luminance (0-255) below which a pixel counts as ink. It is the DarkThreshold of tools/measure_zones.ps1, which measured the zones, so the check sees the same text.
@@ -24,7 +24,7 @@ const inkThreshold = 150
 // @param dir Directory for the rendered pages, one PAGE.png for each page (PAGE is the page name). Created when missing.
 // @return 0 when every page renders and passes every check, 1 otherwise. Use it as the exit code.
 func runRenderCheck(dir string) int {
-	h := newHAClient(0)
+	h := newHAClient(0, nil)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fmt.Printf("FAIL: %v\n", err)
 		return 1
@@ -87,8 +87,8 @@ func writePNG(path string, img image.Image) error {
 // @return One message for each failed check. Empty when the render passes.
 func checkRender(img image.Image, p *page) []string {
 	b := img.Bounds()
-	if b.Dx() != pv3.PanelW || b.Dy() != pv3.PanelH {
-		return []string{fmt.Sprintf("image is %dx%d, want %dx%d", b.Dx(), b.Dy(), pv3.PanelW, pv3.PanelH)}
+	if b.Dx() != pv3.Joan6.W || b.Dy() != pv3.Joan6.H {
+		return []string{fmt.Sprintf("image is %dx%d, want %dx%d", b.Dx(), b.Dy(), pv3.Joan6.W, pv3.Joan6.H)}
 	}
 	var failures []string
 	if !leftStripBlank(img, leftStripWidth) {
@@ -96,7 +96,7 @@ func checkRender(img image.Image, p *page) []string {
 	}
 	for i, z := range p.Zones {
 		name := fmt.Sprintf("zone %d (%d,%d)-(%d,%d)", i, z.X1, z.Y1, z.X2, z.Y2)
-		if z.X1 < 0 || z.Y1 < 0 || z.X2 > pv3.PanelW || z.Y2 > pv3.PanelH || z.X1 >= z.X2 || z.Y1 >= z.Y2 {
+		if z.X1 < 0 || z.Y1 < 0 || z.X2 > pv3.Joan6.W || z.Y2 > pv3.Joan6.H || z.X1 >= z.X2 || z.Y1 >= z.Y2 {
 			failures = append(failures, name+": not inside the image")
 			continue
 		}
@@ -111,7 +111,7 @@ func checkRender(img image.Image, p *page) []string {
 			{fmt.Sprintf("top row y=%d", z.Y1), image.Rect(z.X1, z.Y1, z.X2, z.Y1+1), true},
 			{fmt.Sprintf("bottom row y=%d", z.Y2-1), image.Rect(z.X1, z.Y2-1, z.X2, z.Y2), true},
 			{fmt.Sprintf("left column x=%d", z.X1), image.Rect(z.X1, z.Y1, z.X1+1, z.Y2), z.X1 > 0},
-			{fmt.Sprintf("right column x=%d", z.X2-1), image.Rect(z.X2-1, z.Y1, z.X2, z.Y2), z.X2 < pv3.PanelW},
+			{fmt.Sprintf("right column x=%d", z.X2-1), image.Rect(z.X2-1, z.Y1, z.X2, z.Y2), z.X2 < pv3.Joan6.W},
 		}
 		for _, e := range edges {
 			if !e.check {

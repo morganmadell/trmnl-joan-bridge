@@ -4,19 +4,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"image"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
+
+var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 // @brief Content source that renders a Home Assistant Lovelace dashboard for the panel.
 //
-// @details Screenshots the current page with headless Chromium (see ha_render.go) and encodes it
-// with pv3.Pack and pv3.EncodeFramePacked, as trmnlClient does for TRMNL images. Owns the
+// @details Screenshots the current page with headless Chromium (see ha_render.go) and passes it to
+// setImage (joan.Server.SetImage), as trmnl.Client does for TRMNL images. Owns the
 // current-page state and routes taps through the zone config (see ha_zones.go). A tap that switches
 // page or calls a service triggers an immediate re-render, so the change shows before the next
 // heartbeat.
@@ -27,6 +30,7 @@ type haClient struct {
 	waitMs      int
 	fallback    time.Duration
 	zones       *zoneConfig
+	setImage    func(image.Image)
 
 	mu      sync.Mutex
 	curPage string
@@ -39,8 +43,9 @@ type haClient struct {
 // zone file cannot be loaded.
 //
 // @param fallback Interval between unprompted re-renders (REFRESH_INTERVAL).
+// @param setImage Receives each rendered page.
 // @return A client that shows the first page of the zone config.
-func newHAClient(fallback time.Duration) *haClient {
+func newHAClient(fallback time.Duration, setImage func(image.Image)) *haClient {
 	haURL := strings.TrimRight(env("HA_URL", ""), "/")
 	haToken := env("HA_TOKEN", "")
 	if haURL == "" || haToken == "" {
@@ -60,6 +65,7 @@ func newHAClient(fallback time.Duration) *haClient {
 		waitMs:      envInt("RENDER_WAIT_MS", 4000),
 		fallback:    fallback,
 		zones:       zc,
+		setImage:    setImage,
 		curPage:     zc.Pages[0].Name,
 	}
 }
@@ -77,20 +83,18 @@ func (h *haClient) currentPage() *page {
 	return &h.zones.Pages[0] // config changed under us or curPage stale; fall back to page 0
 }
 
-// @brief Render the current page and store the frame (satisfies contentSource).
+// @brief Render the current page and pass it to setImage (satisfies contentSource).
 //
-// @param fc Frame store that receives the packed framebuffer and the full frame.
-// @return The render error, or nil.
-func (h *haClient) refresh(fc *frameStore) error {
+// @return True and nil after a render, or false and the render error.
+func (h *haClient) refresh() (bool, error) {
 	p := h.currentPage()
 	img, err := renderDashboard(h.chromiumBin, h.haURL, h.haToken, p.Path, h.waitMs)
 	if err != nil {
-		return err
+		return false, err
 	}
-	packed := pv3.Pack(img)
-	fc.set(packed, pv3.EncodeFramePacked(packed))
+	h.setImage(img)
 	log.Printf("rendered page %q (%s)", p.Name, p.Path)
-	return nil
+	return true, nil
 }
 
 // @brief Re-render the current page forever, once per fallback interval (satisfies contentSource).
@@ -98,13 +102,11 @@ func (h *haClient) refresh(fc *frameStore) error {
 // @details Home Assistant gives no refresh rate, so the interval is REFRESH_INTERVAL. A longer
 // interval gives less e-ink ghosting and less battery use. Render errors are logged and the loop
 // continues, and the wait doubles after each failure in a row (see backoff). Never returns.
-//
-// @param fc Frame store to update.
-func (h *haClient) loop(fc *frameStore) {
+func (h *haClient) run() {
 	failures := 0
 	for {
 		time.Sleep(backoff(h.fallback, failures))
-		if err := h.refresh(fc); err != nil {
+		if _, err := h.refresh(); err != nil {
 			failures++
 			log.Printf("HA render failed (%d in a row): %v", failures, err)
 			continue
@@ -141,11 +143,10 @@ func backoff(base time.Duration, failures int) time.Duration {
 // service. After an action it re-renders. A tap in no zone, or in a zone with no action, changes
 // nothing.
 //
-// @param x Raw panel X coordinate from Joan.
-// @param y Raw panel Y coordinate from Joan.
-// @param fc Frame store to update after the tap.
-func (h *haClient) onTouch(x, y int, fc *frameStore) {
-	dispX, dispY := pv3.PanelW-x, pv3.PanelH-y
+// @param t Raw panel coordinates from Joan.
+func (h *haClient) onTouch(t pv3.Touch) {
+	x, y := t.X, t.Y
+	dispX, dispY := pv3.Joan6.W-x, pv3.Joan6.H-y
 
 	p := h.currentPage()
 	action := p.hit(dispX, dispY)
@@ -172,10 +173,13 @@ func (h *haClient) onTouch(x, y int, fc *frameStore) {
 		return
 	}
 
-	if err := h.refresh(fc); err != nil {
+	if _, err := h.refresh(); err != nil {
 		log.Printf("post-tap render failed: %v", err)
 	}
 }
+
+// @brief Ignore panel telemetry (satisfies contentSource): Home Assistant has no use for it.
+func (h *haClient) onHello(pv3.Hello) {}
 
 // @brief Call a Home Assistant service through the REST API.
 //

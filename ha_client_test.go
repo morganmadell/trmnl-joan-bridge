@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 // A chromium path that cannot start, so the re-render after a tap fails fast and
@@ -74,11 +74,11 @@ func TestCurrentPageFallsBackToFirst(t *testing.T) {
 }
 
 // Raw panel taps are rotated 180 degrees from the display. A tap at raw
-// (PanelW-x, PanelH-y) must hit the zone at display (x, y).
+// (W-x, H-y) must hit the zone at display (x, y).
 func TestOnTouchFlipsRawCoordinates(t *testing.T) {
 	h := newTestHAClient(t, "http://unused")
 	dispX, dispY := 500, 40 // "controls" tab zone (342..683, 0..80)
-	h.onTouch(pv3.PanelW-dispX, pv3.PanelH-dispY, &frameStore{})
+	h.onTouch(pv3.Touch{X: pv3.Joan6.W - dispX, Y: pv3.Joan6.H - dispY})
 	if h.curPage != "controls" {
 		t.Errorf("curPage = %q, want controls", h.curPage)
 	}
@@ -88,7 +88,7 @@ func TestOnTouchFlipsRawCoordinates(t *testing.T) {
 // zone, so a missing flip would show up as no page change.
 func TestOnTouchOutsideZoneKeepsPage(t *testing.T) {
 	h := newTestHAClient(t, "http://unused")
-	h.onTouch(500, 40, &frameStore{})
+	h.onTouch(pv3.Touch{X: 500, Y: 40})
 	if h.curPage != "sensors" {
 		t.Errorf("curPage = %q, want sensors (tap hit no zone)", h.curPage)
 	}
@@ -101,7 +101,7 @@ func TestOnTouchServiceCall(t *testing.T) {
 
 	h := newTestHAClient(t, srv.URL)
 	h.curPage = "controls"
-	h.onTouch(pv3.PanelW-100, pv3.PanelH-200, &frameStore{}) // display (100, 200): boardroom TV zone
+	h.onTouch(pv3.Touch{X: pv3.Joan6.W - 100, Y: pv3.Joan6.H - 200}) // display (100, 200): boardroom TV zone
 	if gotPath != "/api/services/media_player/toggle" {
 		t.Errorf("service path = %q", gotPath)
 	}
