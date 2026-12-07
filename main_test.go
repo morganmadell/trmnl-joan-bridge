@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 func TestFrameStoreNewFrameIsNew(t *testing.T) {

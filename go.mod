@@ -1,4 +1,4 @@
-module trmnl-joan-bridge
+module github.com/mrfyda/trmnl-joan-bridge
 
 go 1.26
 

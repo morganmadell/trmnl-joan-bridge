@@ -35,7 +35,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"trmnl-joan-bridge/pv3"
+	"github.com/mrfyda/trmnl-joan-bridge/pv3"
 )
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
