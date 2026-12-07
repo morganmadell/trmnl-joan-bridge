@@ -20,12 +20,13 @@ import (
 	"golang.org/x/image/draw"
 )
 
-// VSS block layout. A region's packed pixels are split in two: the last
-// preHdrRawSz bytes ride raw in the pre-header, the rest is LZ4-chunked into
-// blockSz-byte dataBlocks. The pre-header fills one chunk past its 4-byte
-// prefix (56 preamble bytes + 24 RectangleHeader + 4720 pixels = 4800), so the
-// 4720-byte tail is fixed regardless of panel dimensions. For a 1024×758 full
-// frame (388096 bytes), that leaves 79×4800 + 4176 = 383376 bytes (80 blocks).
+// VSS block layout. A region's packed pixels are split in two: the first
+// preHdrRawSz bytes ride raw in the pre-header, and the remaining bytes are
+// LZ4-chunked into blockSz-byte dataBlocks. The pre-header fills one chunk
+// past its 4-byte prefix (56 preamble bytes + 24 RectangleHeader + 4720 pixels
+// = 4800), so the 4720-byte head is fixed regardless of panel dimensions. For a
+// 1024×758 full frame (388096 bytes), that leaves 79×4800 + 4176 = 383376 bytes
+// (80 blocks).
 const (
 	blockSz     = 4800
 	preHdrRawSz = 4720
@@ -71,13 +72,13 @@ func (p Panel) EncodeFrame(packed []byte, id UUID) []byte {
 }
 
 // encodeRegion assembles a complete PV3 frame for device id painting data —
-// the region's w*h/2 packed pixels — at panel rectangle r. The last preHdrRawSz
-// bytes of data ride in the pre-header tail; the rest are LZ4-chunked into
-// blocks. See docs/pv3-frame-format.md.
+// the region's w*h/2 packed pixels — at panel rectangle r. The first
+// preHdrRawSz bytes of data ride raw in the pre-header; the rest are
+// LZ4-chunked into blocks. See docs/pv3-frame-format.md.
 func encodeRegion(data []byte, r rect, id UUID) []byte {
-	tail := data[len(data)-preHdrRawSz:]
-	blocks, count := buildBlocks(data[:len(data)-preHdrRawSz])
-	preHdr := buildPreHeader(r, tail, id)
+	head := data[:preHdrRawSz]
+	blocks, count := buildBlocks(data[preHdrRawSz:])
+	preHdr := buildPreHeader(r, head, id)
 
 	// ImageHeader: [Checksum, NrPrimitives, Options=len-4, PayloadLength, Reserved=1]
 	var ih [20]byte
@@ -108,19 +109,20 @@ func withProtocolHeader(body []byte) []byte {
 
 // buildPreHeader assembles the pre-header for rectangle r on device id: the
 // 60-byte preamble (with UUID and its two payload-size fields rewritten — the
-// device validates the sizes), the 24-byte RectangleHeader, then the raw tail
-// pixels. buildPreHeader(Joan6.fullScreen(), …, DefaultUUID) reproduces the
-// captured full-frame header byte-for-byte.
-func buildPreHeader(r rect, tail []byte, id UUID) []byte {
+// device validates the sizes), the 24-byte RectangleHeader, then the first
+// preHdrRawSz raw pixels of the region.
+// buildPreHeader(Joan6.fullScreen(), …, DefaultUUID) reproduces the captured
+// full-frame header byte-for-byte.
+func buildPreHeader(r rect, head []byte, id UUID) []byte {
 	p := append([]byte(nil), preamble...)
 	copy(p[8:24], id[:])
 	binary.LittleEndian.PutUint32(p[32:], uint32(r.payload()+44))
 	binary.LittleEndian.PutUint32(p[52:], uint32(r.payload()+24))
 
-	pre := make([]byte, 0, len(p)+24+len(tail))
+	pre := make([]byte, 0, len(p)+24+len(head))
 	pre = append(pre, p...)
 	pre = append(pre, rectHeader(r)...)
-	pre = append(pre, tail...)
+	pre = append(pre, head...)
 	return pre
 }
 

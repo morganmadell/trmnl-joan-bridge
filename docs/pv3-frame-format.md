@@ -63,31 +63,35 @@ CompressPacket(packet) → Marshall(packet) → ToBlocks: chunk into PayloadLeng
 
 ## Block / pixel coverage
 
-The panel is 1024×758 at 4-bit grayscale = **388096 bytes** (2 px/byte). The 80
-`dataBlock`s cover `packed[0:383376]` (79×4800 + 4176 = the top 749 rows); the
-**pre-header carries the remaining 4720 bytes** = `packed[383376:388096]`, which
-the device places at the end of the framebuffer (the bottom ~9 rows after the
-fixed 180° rotation).
+The panel is 1024×758 at 4-bit grayscale = **388096 bytes** (2 px/byte). VSS
+chunks the serialized image packet into 4800-byte pieces:
+
+- The **pre-header** (chunk 0 past its 4-byte prefix) carries the 56-byte
+  preamble + 24-byte `RectangleHeader` + the **first 4720 bytes** of the
+  region's pixel payload (`packed[0:4720]`, totaling 4800 bytes).
+- The 80 `dataBlock`s carry the **remaining 383376 bytes**
+  (`packed[4720:388096]`, 79×4800 + 4176).
+
+The device reassembles the region by concatenating `pre-header pixels ++ blocks`
+in natural order (zero column shift, zero vertical wrap).
 
 ## The pre-header
 
 ```
-pre-header = 60-byte preamble + RectangleHeader (24 B) + tail pixels (raw, 4720 B)
+pre-header = 60-byte preamble + RectangleHeader (24 B) + first 4720 pixel bytes (raw)
 ```
 
-The 60-byte preamble carries the device UUID
-(`42 00 28 00 0d 51 37 31 37 34 39 34`), the `PacketImage` type (5), two nonce
-fields the device does **not** validate, and two **payload-size fields it does
-validate** (byte 32 = payload + 44, byte 52 = payload + 24; payload = the region
-byte count). The `RectangleHeader` (above) is the region descriptor; the tail is
-the last 4720 bytes of the region's pixels (the part the blocks don't cover).
-`ImageHeader.Options` = the pre-header region length − 4.
+The 60-byte preamble carries the device UUID, the `PacketImage` type (5), two
+nonce fields the device does **not** validate, and two **payload-size fields it
+does validate** (byte 32 = payload + 44, byte 52 = payload + 24; payload = the
+region byte count). The `RectangleHeader` (above) is the region descriptor; the
+4720-byte raw pixel head is `data[:4720]`. `ImageHeader.Options` = the
+pre-header region length − 4.
 
 ## How the shim builds a frame
 
-`pv3/encode.go` regenerates the pre-header every frame: `preHeaderHdr84` (the
-84-byte header, fixed for this device) + the image's **real** tail pixels
-`packed[383376:388096]` sent raw, with `Options = len − 4`. The 80 blocks are
-LZ4-compressed; the tail is raw (the device accepts a raw tail — VSS itself sends
-raw for incompressible content). This is why the bottom ~9 rows show live content
-rather than a frozen blob.
+`pv3/encode.go` builds the pre-header per frame: the 60-byte preamble (with the
+device's UUID and region sizes), the 24-byte `RectangleHeader`, and the first
+4720 pixel bytes `data[:4720]` sent raw, with `Options = len − 4`. The
+remaining bytes `data[4720:]` are chunked into 4800-byte LZ4 `dataBlock`s
+(stored raw when incompressible).

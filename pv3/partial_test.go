@@ -103,13 +103,13 @@ func TestEncodePartialRoundTrip(t *testing.T) {
 				t.Errorf("rect PayloadLength = %d, want %d", gotPL, w*h/2)
 			}
 
-			// Tail is the last preHdrRawSz bytes of the pre-header.
-			tail := pre[84:]
-			if len(tail) != preHdrRawSz {
-				t.Fatalf("tail len = %d, want %d", len(tail), preHdrRawSz)
+			// Head is the first preHdrRawSz bytes of the region's pixels, carried in the pre-header.
+			head := pre[84:]
+			if len(head) != preHdrRawSz {
+				t.Fatalf("head len = %d, want %d", len(head), preHdrRawSz)
 			}
 
-			// Walk + decompress the blocks; region = blockData ++ tail must equal the
+			// Walk + decompress the blocks; region = head ++ blockData must equal the
 			// region extracted straight from next.
 			blocks := body[20+preHdrLen:]
 			var blockData []byte
@@ -134,7 +134,7 @@ func TestEncodePartialRoundTrip(t *testing.T) {
 				t.Errorf("blocks ended at %d, region len %d", off, len(blocks))
 			}
 
-			region := append(append([]byte(nil), blockData...), tail...)
+			region := append(append([]byte(nil), head...), blockData...)
 			want := extractRegion(p, next, x, y, w, h)
 			if len(region) != len(want) {
 				t.Fatalf("reassembled region %d bytes, want %d", len(region), len(want))

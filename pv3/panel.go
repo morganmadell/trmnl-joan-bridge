@@ -47,7 +47,7 @@ var Joan6 = Panel{
 	W:        1024,
 	H:        758,
 	Rotation: 180,
-	ColStart: 224,
+	ColStart: 0,
 }
 
 // Panels lists the built-in panel models, with the default first.

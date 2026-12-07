@@ -37,24 +37,31 @@ Everything else — preamble shape, ImageHeader, ProtocolHeader, LZ4 block forma
 ### Region pixel layout
 
 The region is **region-packed**: `H` rows × `W/2` bytes, row-major, stride `W/2`
-(not the panel's 512). It is read from the same packed framebuffer a full frame
-uses, applying the colStartOffset scan shift — region byte `(r, cb)` is:
+(not the panel's 512). It is read directly from the packed framebuffer:
 
 ```
-framebuffer[(Y+r)*512 + ((X/2 + cb − 112) mod 512)]    # 112 = colStartOffset/2 = 224/2
+framebuffer[(Y+r)*rowBytes + (X/2 + cb)]
 ```
 
-Rows do not wrap; columns wrap at 512 (the −224 px shift). There is **no extra
-rotation** between region and framebuffer — the 180° + colStartOffset is baked
-equally into full and partial frames.
+There is **no extra rotation** between region and framebuffer — the panel's
+180° rotation is baked equally into full and partial frames.
 
-### The tail/block split (the "4720 constant")
+### The head/block split (the "4720 constant")
 
-For *every* frame, `PayloadLength (= W*H/2) == 4720 + Σ block rawSize`. The region
-payload = pre-header tail (the last 4720 bytes) ++ the block stream (the rest),
-chunked at rawSize 4800 — identical to the full frame (tail 4720, blocks cover the
-first 383376). A multi-rect capture tiles three regions back-to-back in this
-payload with **zero leftover**, confirming it byte-exactly.
+For *every* frame, `PayloadLength (= W*H/2) == 4720 + Σ block rawSize`. The
+region payload is split in natural order: the **first** 4720 bytes
+(`region[:4720]`) ride raw in the pre-header, and the remaining bytes
+(`region[4720:]`) are LZ4-chunked into 4800-byte `dataBlock`s. The device
+reassembles `preHeaderPixels ++ blocks`.
+
+> **Historical note:** an earlier version of this repo mistakenly placed the
+> *last* 4720 bytes in the pre-header and the *first* bytes in the blocks. On a
+> full 1024×758 screen (`rowBytes = 512`), that rotated the framebuffer by 4720
+> bytes = 9 rows + 112 bytes (224 px), which was masked horizontally by a
+> `colStartOffset = 224` workaround while still shifting the full frame 9 rows
+> vertically and scrambling partial rectangles of any other width. Placing the
+> first 4720 bytes in the pre-header fixes both full-frame vertical alignment
+> and partial-update pixel alignment with `ColStart = 0`.
 
 ### Coordinate transform (panel is 180°)
 

@@ -14,7 +14,8 @@ const maxPartialFraction = 6
 //
 // Returns ok=false — the caller falls back to EncodeFrame — when nothing
 // changed, when the dirty box spans too much of the screen, or when the region
-// is too small to fill the fixed tail. See docs/partial-updates.md.
+// is too small to fill the fixed 4720-byte pre-header pixel head. See
+// docs/partial-updates.md.
 func (p Panel) EncodePartial(prev, next []byte, id UUID) (frame []byte, ok bool) {
 	r, ok := p.dirtyRect(prev, next)
 	if !ok {
