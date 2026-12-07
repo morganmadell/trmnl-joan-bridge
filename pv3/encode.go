@@ -20,20 +20,16 @@ import (
 	"golang.org/x/image/draw"
 )
 
-// VSS block layout for a full frame — the 80 dataBlocks cover the first blockTotal
-// bytes, the pre-header tail carries the remaining preHdrRawSz:
-//
-//	79 blocks × 4800 bytes = 375600 bytes
-//	 1 block  × 4176 bytes =   4176 bytes  (last block, partial)
-//	 total in blocks:         383376 bytes  (pixels 0..766751)
-//	 pre-header raw:            4720 bytes  (pixels 766752..776191)
-//	 grand total:             388096 bytes  = 1024×758/2 ✓
+// VSS block layout. A region's packed pixels are split in two: the last
+// preHdrRawSz bytes ride raw in the pre-header, the rest is LZ4-chunked into
+// blockSz-byte dataBlocks. The pre-header fills one chunk past its 4-byte
+// prefix (56 preamble bytes + 24 RectangleHeader + 4720 pixels = 4800), so the
+// 4720-byte tail is fixed regardless of panel dimensions. For a 1024×758 full
+// frame (388096 bytes), that leaves 79×4800 + 4176 = 383376 bytes (80 blocks).
 const (
 	numBlocks   = 80
 	blockSz     = 4800
-	lastBlockSz = 4176
-	blockTotal  = 79*blockSz + lastBlockSz     // 383376
-	preHdrRawSz = PanelW*PanelH/2 - blockTotal // 4720
+	preHdrRawSz = 4720
 )
 
 // rect is a panel-space rectangle. Its region payload is w*h/2 packed bytes (the

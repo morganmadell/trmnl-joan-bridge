@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -31,6 +32,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"trmnl-joan-bridge/pv3"
@@ -112,8 +114,20 @@ type session interface {
 	write(p []byte) error
 }
 
-// netSession adapts a net.Conn to session: it applies the read deadline serve
-// asks for, then decodes one framed PV3 message.
+// errIdle reports a read that timed out before any message began: the link was
+// quiet for the whole timeout and the stream remains in sync.
+var errIdle = errors.New("no message within timeout")
+
+// messageTimeout bounds reading the rest of a message once its first byte arrives.
+const messageTimeout = 30 * time.Second
+
+// writeTimeout bounds writing one packet so a dropped link does not leak a
+// goroutine waiting on kernel TCP retries. Variable so tests can shorten it.
+var writeTimeout = time.Minute
+
+// netSession adapts a net.Conn to session: it waits up to timeout with Peek(1)
+// so an idle timeout never leaves half a message consumed, then reads one
+// framed PV3 message under messageTimeout.
 type netSession struct {
 	conn net.Conn
 	r    *bufio.Reader
@@ -121,10 +135,18 @@ type netSession struct {
 
 func (s *netSession) read(timeout time.Duration) (pv3.Message, error) {
 	s.conn.SetReadDeadline(time.Now().Add(timeout))
+	if _, err := s.r.Peek(1); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, errIdle
+		}
+		return nil, err
+	}
+	s.conn.SetReadDeadline(time.Now().Add(messageTimeout))
 	return pv3.ReadMessage(s.r)
 }
 
 func (s *netSession) write(p []byte) error {
+	s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := s.conn.Write(p)
 	return err
 }
@@ -196,13 +218,12 @@ func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote s
 			log.Printf("[%s] write frame: %v", remote, err)
 			return
 		}
-		fc.markSent(version)
 		log.Printf("[%s] pushed %s frame (%d bytes)", remote, mode, len(pv3.SessionACK)+len(frame))
 
 		// Joan replies with an image ACK ~1.6s after rendering the frame. The ACK
 		// confirms the device now shows this framebuffer — the baseline for the
-		// next partial. A missed ACK returns (disconnect), so the next connection
-		// re-syncs with a full frame.
+		// next partial — and only then is the version marked delivered. A missed
+		// ACK returns (disconnect), so the next connection re-pushes it in full.
 		reply, err := s.read(15 * time.Second)
 		if err != nil {
 			log.Printf("[%s] no image ACK after push: %v", remote, err)
@@ -210,6 +231,7 @@ func serve(s session, fc *frameStore, st *deviceStatus, onTouch func(), remote s
 		}
 		if _, ok := reply.(pv3.ImageAck); ok {
 			lastDisplayed = packed
+			fc.markSent(version)
 			log.Printf("[%s] image ACK received", remote)
 		} else {
 			log.Printf("[%s] post-push: expected image ACK, got %T", remote, reply)
@@ -262,13 +284,40 @@ type trmnlClient struct {
 	server   string
 	deviceID string
 	token    string
-	fallback time.Duration
+	fallback time.Duration // configured poll interval when TRMNL gives no refresh_rate
+	rate     atomic.Int64  // TRMNL's last refresh_rate as a time.Duration, 0 if omitted
 	status   *deviceStatus
 }
 
 type displayResponse struct {
 	ImageURL    string `json:"image_url"`
 	RefreshRate int    `json:"refresh_rate"` // seconds; 0 means use fallback
+}
+
+// maxRefresh caps the refresh_rate TRMNL may set so a huge value neither pauses
+// polling indefinitely nor overflows time.Duration.
+const maxRefresh = 24 * time.Hour
+
+// refreshRate converts TRMNL's refresh_rate in seconds to a duration capped at
+// maxRefresh, or 0 when non-positive.
+func refreshRate(seconds int) time.Duration {
+	switch {
+	case seconds <= 0:
+		return 0
+	case seconds >= int(maxRefresh/time.Second):
+		return maxRefresh
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// interval returns the active poll cadence: TRMNL's last refresh_rate, or the
+// configured fallback while none was given; at least 1 second.
+func (tc *trmnlClient) interval() time.Duration {
+	d := time.Duration(tc.rate.Load())
+	if d <= 0 {
+		d = tc.fallback
+	}
+	return max(d, time.Second)
 }
 
 func (tc *trmnlClient) refresh(fc *frameStore) error {
@@ -285,8 +334,8 @@ func (tc *trmnlClient) refresh(fc *frameStore) error {
 	// render sizing. Constant integers, so always valid.
 	req.Header.Set("Width", strconv.Itoa(pv3.PanelW))
 	req.Header.Set("Height", strconv.Itoa(pv3.PanelH))
-	// Report our poll cadence (the refresh_rate TRMNL last gave us).
-	req.Header.Set("Refresh-Rate", strconv.Itoa(int(tc.fallback.Seconds())))
+	// Report our poll cadence (the refresh_rate TRMNL last gave us, or fallback).
+	req.Header.Set("Refresh-Rate", strconv.Itoa(int(tc.interval().Seconds())))
 	// Forward the latest device telemetry (deviceStatus owns the units and the
 	// TRMNL header contract); a no-op until a hello has been parsed.
 	if tc.status != nil {
@@ -306,6 +355,8 @@ func (tc *trmnlClient) refresh(fc *frameStore) error {
 	if err := json.NewDecoder(resp.Body).Decode(&dr); err != nil {
 		return err
 	}
+	// Every response updates the cadence; omitting refresh_rate reverts to fallback.
+	tc.rate.Store(int64(refreshRate(dr.RefreshRate)))
 	if dr.ImageURL == "" {
 		return nil // no new image
 	}
@@ -319,9 +370,6 @@ func (tc *trmnlClient) refresh(fc *frameStore) error {
 		return err
 	}
 	fc.set(packed, full)
-	if dr.RefreshRate > 0 {
-		tc.fallback = time.Duration(dr.RefreshRate) * time.Second
-	}
 	return nil
 }
 
@@ -364,11 +412,7 @@ func (tc *trmnlClient) fetchFrame(url string) (packed, full []byte, err error) {
 
 func (tc *trmnlClient) loop(fc *frameStore) {
 	for {
-		interval := tc.fallback
-		if interval < time.Second {
-			interval = time.Second
-		}
-		time.Sleep(interval)
+		time.Sleep(tc.interval())
 		if err := tc.refresh(fc); err != nil {
 			log.Printf("TRMNL refresh failed: %v", err)
 			continue

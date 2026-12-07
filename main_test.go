@@ -1,9 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"io"
+	"math"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -228,5 +236,118 @@ func TestDeviceStatusDropsImplausible(t *testing.T) {
 	st.setHeaders(h)
 	if len(h) != 0 {
 		t.Errorf("implausible telemetry forwarded: %v", h)
+	}
+}
+
+// If the panel disconnects before sending an image ACK, the frame must remain
+// marked unsent so the next connection re-pushes it.
+func TestServeDoesNotMarkSentWithoutImageAck(t *testing.T) {
+	fc := &frameStore{}
+	fc.set(nil, []byte("FRAME"))
+	s := &scriptedSession{reads: []readResult{
+		{msg: pv3.Hello{}},
+		{err: io.EOF}, // dropped before ImageAck
+	}}
+	serve(s, fc, &deviceStatus{}, func() {}, "test")
+
+	if _, _, _, isNew := fc.load(); !isNew {
+		t.Fatal("frame marked sent despite missing ImageAck")
+	}
+}
+
+func TestNetSessionIdleAndWriteTimeout(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	s := &netSession{conn: c1, r: bufio.NewReader(c1)}
+
+	// Idle read returns errIdle without consuming anything.
+	if _, err := s.read(20 * time.Millisecond); !errors.Is(err, errIdle) {
+		t.Fatalf("idle read err = %v, want errIdle", err)
+	}
+
+	// Stream is still usable after errIdle: send a valid 44-byte ImageAck body.
+	go func() {
+		pkt := make([]byte, 20+44)
+		binary.LittleEndian.PutUint32(pkt[12:16], 44)
+		c2.Write(pkt)
+	}()
+	msg, err := s.read(time.Second)
+	if err != nil {
+		t.Fatalf("read after idle: %v", err)
+	}
+	if _, ok := msg.(pv3.ImageAck); !ok {
+		t.Fatalf("got %T, want pv3.ImageAck", msg)
+	}
+
+	// Write timeout triggers when the peer stops reading.
+	orig := writeTimeout
+	writeTimeout = 20 * time.Millisecond
+	defer func() { writeTimeout = orig }()
+	if err := s.write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("blocked write err = %v, want os.ErrDeadlineExceeded", err)
+	}
+}
+
+func TestTrmnlRefreshRateAndRace(t *testing.T) {
+	if got := refreshRate(0); got != 0 {
+		t.Errorf("refreshRate(0) = %v, want 0", got)
+	}
+	if got := refreshRate(-5); got != 0 {
+		t.Errorf("refreshRate(-5) = %v, want 0", got)
+	}
+	if got := refreshRate(math.MaxInt); got != maxRefresh {
+		t.Errorf("refreshRate(MaxInt) = %v, want %v", got, maxRefresh)
+	}
+
+	var mu sync.Mutex
+	respRate := 120
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rate := respRate
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if rate > 0 {
+			w.Write([]byte(`{"image_url":"","refresh_rate":120}`))
+		} else {
+			w.Write([]byte(`{"image_url":""}`))
+		}
+	}))
+	defer srv.Close()
+
+	tc := &trmnlClient{server: srv.URL, deviceID: "AA:BB:CC:DD:EE:FF", token: "tok", fallback: 45 * time.Second}
+	fc := &frameStore{}
+
+	// Concurrent refresh + interval read must pass under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = tc.refresh(fc)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = tc.interval()
+		}
+	}()
+	wg.Wait()
+
+	if got := tc.interval(); got != 120*time.Second {
+		t.Fatalf("interval after refresh_rate=120 = %v, want 120s", got)
+	}
+
+	// Response without refresh_rate reverts to configured fallback.
+	mu.Lock()
+	respRate = 0
+	mu.Unlock()
+	if err := tc.refresh(fc); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if got := tc.interval(); got != 45*time.Second {
+		t.Fatalf("interval after omitted refresh_rate = %v, want 45s", got)
 	}
 }
